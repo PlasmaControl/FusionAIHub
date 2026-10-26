@@ -124,6 +124,15 @@ Data, all under `/scratch/gpfs/EKOLEMEN/ps9551/ignite/` (`DATA_ROOT` = `.../igni
   - `dynamics_step<N>.pt` (frozen snapshots)
   - `split_shots.json`, `loss_history.jsonl`, `scorecard_<step>/`
 - `tend_all.json` (`LIVE_END_JSON`), `demo_figures/`.
+- Coverage (checked 2026-10-26):
+  - The cache holds 8,751 shots and covers the whole split: train 7,877, val 441,
+    test 436, 15 pinned.
+  - `act_global` has 8,315 shots and is **missing all 436 test shots**. A test-set
+    rollout with `IGNITE_ACT_GLOBAL` set fails until they are built.
+  - `tend_all.json` has only 3,828 shots, so 3,441 of 7,877 training shots have a plasma
+    end time. The rest count as live to the end: no post-shot masking, and only start
+    windows 0–9. Every StellarAI run trains this way.
+  - There is no `_presence.json`, so `MASK_ABSENT=1` needs `BUILD_PRESENCE=1` first.
 - Raw HDF5 shots are **not** on StellarAI. The cache cannot be rebuilt here, and evals run
   with `IGNITE_EVAL_RAW_GT=0`.
 
