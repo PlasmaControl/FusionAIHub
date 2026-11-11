@@ -151,7 +151,7 @@ torchrun.
   inside the scripts.
 - Smoke-test a launcher on one GPU in about 5 min:
   `sbatch -N1 --ntasks-per-node=1 --gpus-per-node=1 -t 0:45:00 --export=ALL,OUT_DIR=<scratch dir>,STEPS=<resume step+20>,CKPT_EVERY=10,SNAPSHOT_EVERY=0,VAL_WINDOWS=8 <launcher>`
-  Then delete `OUT_DIR`, because each checkpoint is 3.6 GB.
+  Then delete `OUT_DIR`, because each checkpoint is 3.6 GB (10 GB at 48 layers).
   - Validation and `dynamics_latest.pt` both happen every `CKPT_EVERY` steps (default
     200). The final step doesn't save, so a smoke run needs `CKPT_EVERY` < `STEPS`.
 - Throughput and memory per GPU on B200, d1024, micro-batch 2, gradient checkpointing:
@@ -160,15 +160,57 @@ torchrun.
   |---|---|---|---|
   | 16 layers (`live_aug`) | 64 GPUs | 1.8 s | — |
   | 16 layers, block forcing + depth-2 forecasts + accumulation 4 (`evt`) | 32 GPUs | ~20 s | — |
+  | 16 layers + rollout loss, horizon 8 (`live_unroll`) | 64 GPUs | 4.8 s (3.0 s of it the unroll) | 44 GB |
   | **48 layers** (`launch_ss75g_l48.sh`) | 8 GPUs, smoke job 6101 | 5.2 s (early, before scheduled sampling ramps in) | 72 GB of 180 GB |
+  | 48 layers, 2 nodes, accumulation 4 | 16 GPUs, job 6668 | 20.4 s | 75 GB |
+  | 48 layers, 4 nodes, accumulation 2 | 32 GPUs, job 6647 | 10.4 s | 78 GB |
 
-  At 72 GB, depth is not limited by memory.
+  At 78 GB, depth is not limited by memory. A 48-layer checkpoint is 10 GB.
+- `ss75g_l48` layouts. All keep the effective batch at 128, so legs of different sizes
+  resume each other's `dynamics_latest.pt` in one chain:
+
+  | Nodes | Command | Steps per 12 h leg |
+  |---|---|---|
+  | 8 (script default) | `sbatch scripts/slurm_stellarai/launch_ss75g_l48.sh` | about 8,000 (8-node step time not yet measured) |
+  | 4 | `sbatch -N4 --export=ALL,ACCUM_STEPS=2 scripts/slurm_stellarai/launch_ss75g_l48.sh` | about 4,150 |
+  | 2 | `sbatch -N2 --export=ALL,ACCUM_STEPS=4 scripts/slurm_stellarai/launch_ss75g_l48.sh` | about 2,100 |
+
+  - StellarAI has 20 B200 nodes, and an 8-node job can wait a day for whole free
+    nodes. Take a smaller layout when the queue is full.
+  - The top-priority pending job holds idle nodes for itself (state `planned` or
+    `mixed-` in `sinfo`). A 2-node leg with `--time` short enough to end before that
+    job's start (`squeue --start`) backfills onto them at once.
+  - Chain it in with `scontrol update JobId=<next leg> Dependency=afterany:<new job>`.
+  - A leg that times out loses the steps after its last `CKPT_EVERY` save.
+  - QOS limits: jobs up to 4 h go to `gpu-short`, longer ones to `gpu-medium` (up to
+    24 h). Each allows 10 jobs per user, counting queued ones, so a long chain plus
+    12 h scorecards can fill `gpu-medium`. A 4 h backfill leg can still go on
+    `gpu-short` (`--qos=gpu-short --time=4:00:00`).
 - The launchers' `D_MODEL`, `DEPTH` and `N_HEADS` are stored in the checkpoint. A run
   cannot warm-start into a different depth, so `ss75g_l48` trains from scratch on
   `ss75g_live`'s `split_shots.json`.
 
 Judging checkpoints: `val_loss` (masked CE on fixed windows) does **not** track rollout
-quality. Use the scorecard instead:
+quality. Over 24 scored checkpoints its rank correlation with scorecard skill is +0.41
+(`gen_loss` +0.47): higher loss went with better rollouts. Use rollout skill instead:
+- In training (2026-10-28), `--skill_every` (`SKILL_EVERY`, default `SNAPSHOT_EVERY` in
+  `launch_ss75full.sh`):
+  - Rolls out the last `SKILL_SHOTS` (32) validation shots with the scorecard's
+    val-stage protocol, one shot per GPU.
+  - Logs `val_skill`, `val_skill_mean` (expected frames) and `val_skill_shots` in
+    `loss_history.jsonl`.
+  - `BEST_METRIC=skill` (the launcher default when skill is on) selects
+    `dynamics_best.pt` on it.
+  - The same function, `eval_dynamics.profile_skill`, scores the scorecard's `skill`
+    column.
+  - Cost: about 33 min per shot at 48 layers. While a skill check runs, the NCCL
+    timeout is 3 h, because ranks without a shot wait for the others.
+- `VAL_ROLLOUT_HORIZON` (default 8) logs the cheap `rollout_ce` at every validation.
+  It is not yet known whether it tracks skill; compare it with `val_skill` before
+  relying on it.
+- Offline, the full scorecard (skill plus spectrogram hallucination and NBI/ECH
+  response), which training does not compute:
+
 - `scripts/slurm_stellarai/ckpt_scorecard.sh` with `RUN`, `CKPT_NAME` and
   `STAGE=val|resp|all` runs a held-out rollout, the hallucination metric, and NBI-off/ECH-off
   responses.
@@ -176,6 +218,11 @@ quality. Use the scorecard instead:
   `analysis/checkpoint_scorecard.py`.
 - `scorecard_watch.sh` (a login-node loop) scores new snapshots automatically. Its
   watched runs are set by `RUNS`.
+  - Runs listed in `LONG_RUNS` (default `ss75g_l48`) get 12 h jobs instead of
+    `gpu-short`, which caps jobs at 4 h. At 48 layers the val stage takes about
+    2.5 h and the resp stage about 6 h.
+  - A resp job that times out leaves no `resp.done`. Resubmitting `STAGE=resp`
+    reruns only the shots that have no archive yet.
   - Stop it before editing the script: bash reads its own script while running.
   - Then restart it with
     `setsid nohup bash scripts/slurm_stellarai/scorecard_watch.sh >> logs/scorecard_watch.log 2>&1 < /dev/null &`.
@@ -192,6 +239,58 @@ quality. Use the scorecard instead:
   Pass `--exclude=sai-n01g4` to multi-node training jobs too, until it is fixed.
 - Never `pkill -f` a pattern that also appears in your own command line; it kills your own
   shell.
+
+Spectrogram-weighted runs (from 2026-10-30):
+- The loss weights the 15 modalities equally, so the 5 spectrogram modalities (960 of
+  ~1017 tokens) get 33% of the gradient. `launch_ss75g_spec.sh` forks `ss75g_live_unroll`
+  with them ×`SPEC_WEIGHT` (default 3, i.e. 60%):
+  - `ss75g_spec3_h16` (`ROLLOUT_HORIZON=16`, forked at step ~21400, 17 s/step on 4 nodes)
+  - `ss75g_spec3_h8` (forked at ~28600, 9.5 s/step)
+  - Keep both chains running: 12 h `gpu-medium` legs, `-d afterany:<previous leg>`,
+    `--export=ALL,ROLLOUT_HORIZON=16,STEPS=40000` (h16) or `--export=ALL,STEPS=50000` (h8).
+- At matched step 22000 (2 seeds, 233 val shot×modality pairs, paired medians) h16
+  beats `ss75g_live_unroll` on spectrograms (`claude_scratch/spec_score.py` skill vs
+  persistence +0.006 → +0.084; mhr, co2, bes better, ece worse). Profile skill is equal.
+- **The actuator response is the open problem.** 204011, ECH off at 3.5 s, core T_e change
+  against the same seed under measured actuators (keV):
+
+  | Checkpoint | dT_e |
+  |---|---|
+  | `ss75g_live_unroll@18000` | −0.53 (8/8 seeds) |
+  | `ss75g_live_unroll@22000` | −0.16 |
+  | 50/50 weight average of live_unroll and spec3_h16 at 22000 | −0.09 |
+  | `ss75g_spec3_h16@22000`, `@24000` | +0.02, +0.01 |
+  | `ss75g_spec3_h8@30000` | +0.06 |
+
+  On 204011 the response fades with training and is gone in the spectrogram-weighted runs.
+  Across the scorecard's shots it is not: `ss75g_spec3_h16` 22000–25000 gives ECH-off
+  dT_e −0.44 to −0.32 keV (Te down on 68–86% of shots), the same range as
+  `ss75g_live_unroll` 20000–30000. So the loss is specific to 204011, not general. Never
+  promote a checkpoint on skill alone: check the scorecard's NBI/ECH response too.
+- Rollout loss helps: `ss75g_live_unroll` 14k–30k scores skill 0.19–0.24 and
+  hallucination 0.653–0.664, against `ss75g_live_aug` (no rollout loss) at 30k/40k:
+  0.18 and 0.69. Step 18000 is its best (skill 0.244, ECH response on 91% of shots).
+  The demo figures use `ss75g_live_unroll@18000`.
+- Inference: averaging the decoded outputs of N independent sampled rollouts (seeds) is
+  the one free gain. Profile skill over a single rollout: +0.077 (N=2), +0.114 (4),
+  +0.135 (8, better on 98% of shots). Expected frames (`mean__`) ruin spectrograms
+  (motion ratio 6.6), and averaging checkpoint weights adds nothing.
+
+Actuator counterfactuals must be physically possible (user requirement):
+- Torque cannot change on its own. Change it through the beam mix:
+  - Zero torque: `balance:off=0,1,5,7;counter=2,3;nm_per_mw=-0.979;kv=72@50`
+    (30L and 330L stay on; 150L/R, 30R and 330R off; 210L/R counter-injecting).
+  - 210 must inject counter-current. In 204989 it injects co-current, so 204989 cannot
+    be balanced.
+- ECH: 2024–25 shots use only gyrotron channels 5, 7, 8, 10, at ≤0.6 MW each, all near
+  that limit. ECH can only go down.
+- `linear:<frames>[/<amount>]:<mode>` (`eval_dynamics.apply_actuator_mode`) ramps every
+  channel from its measured value into another mode's over `<frames>`. Beam power,
+  voltage and torque move together, and later measured events still happen.
+  - Example: `linear:20:balance:...@50` (1 s ramp to zero torque)
+  - Example: `linear:20/0.5:...` (half way)
+- Never hold actuators at their switch value (old `ramp:` mode), and never edit `tinj`
+  alone.
 
 Demo and presentation material:
 - `analysis/render_demo_figures.sh` re-renders everything from saved `*_data.npz` on CPU:
