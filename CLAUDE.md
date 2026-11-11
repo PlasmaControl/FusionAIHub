@@ -127,14 +127,121 @@ Data, all under `/scratch/gpfs/EKOLEMEN/ps9551/ignite/` (`DATA_ROOT` = `.../igni
 - Coverage (checked 2026-10-26):
   - The cache holds 8,751 shots and covers the whole split: train 7,877, val 441,
     test 436, 15 pinned.
-  - `act_global` has 8,315 shots and is **missing all 436 test shots**. A test-set
-    rollout with `IGNITE_ACT_GLOBAL` set fails until they are built.
+  - `act_global` covers the whole cache (8,753 entries since 2026-11-04, incl. 199597
+    and 186114). Seven test shots (204033, 204036, 204060, 204222, 204557, 204728,
+    204777) were rebuilt from an FDP re-fetch whose coil channels (`rmp`, `i_coil`)
+    differ from the cache; see `scratch/fdp_actglobal_missing_20261104/NOTE.md`.
+  - `tend_all.json` (from `analysis/shot_duration.py`, a noise-floor consensus of TS,
+    bolometer, neutron and CO2 signals) is wrong by more than 1 s on about 1 in 5 shots
+    (checked 2026-11-08 against the plasma current: 204876 disrupts at ~1.7 s but has 5.48;
+    192883 runs to ~8.2 s but has 4.11). `backfill_act_global.py --co2-tend --tend-only`
+    writes the plasma-current end time (`ip_end`: first drop of |Ip| below 10% of its
+    peak after the peak) to `<models_dir>/plasma_end/` and `<models_dir>/tend_ip.json`,
+    for the training cache and the FDP caches. On the 3,334 cache shots in both tables the
+    median difference is 0.01 s, but 550 differ by more than 1 s.
+  - About 22% of the cache has no plasma (Ip peak below 100 kA): 1,664 train, 96 val,
+    85 test shots. Checked on raw traces (2026-11-08): BT ~0 (field off) or BT on with
+    Ip of a few kA (coil tests, failed breakdowns). `tend_all.json` gives 302 of them an
+    end time; the others count as live to the end. Their spectrogram codes still change
+    from frame to frame (noise), so "codes change" does not mean plasma.
+  - `ignite_prod_v4/tend_ip_fallback.json` (`--merge --fallback tend_all.json`): the
+    Ip end where there is one, `tend_all.json` for the rest (no plasma, no raw file).
+    `ss75g_l48_spec3_h16` trains on it from leg 28076 on (2026-11-09; 24079 is held,
+    superseded).
+  - CO2 is flat in 3,947 cache shots (`scratch/co2_prod_check/flat.json`): 3,752 of the
+    3,754 shots 190000–193999 and 195 above 200000. Their raw files on tigerdata hold no
+    CO2 at all (no BCI path, no `DEN*UF`), but FDP PTDATA does (190599: four live
+    channels). Re-encoding from 2026-11-09 (`--co2-tend --shots <flat.json shots>`, log
+    `scratch/co2_tend_backfill/prod_co2.log`). A full pass redoes shots whose record
+    came from `--tend-only` (no `co2_checked`). Shots whose `DEN*UF` are missing from
+    FDP's PTDATA index (about 1 in 13 FDP shots) have no CO2 and are recorded as such.
+    Shots without a readable raw file (48 missing on tigerdata, 193197 truncated) are
+    re-encoded from the CO2 fetch alone and keep their `tend_all.json` end time.
+    203409 fails: its CO2 is shorter than its entry's 219 frames.
   - `tend_all.json` has only 3,828 shots, so 3,441 of 7,877 training shots have a plasma
     end time. The rest count as live to the end: no post-shot masking, and only start
     windows 0–9. Every StellarAI run trains this way.
   - There is no `_presence.json`, so `MASK_ABSENT=1` needs `BUILD_PRESENCE=1` first.
-- Raw HDF5 shots are **not** on StellarAI. The cache cannot be rebuilt here, and evals run
-  with `IGNITE_EVAL_RAW_GT=0`.
+  - The cache spans shots 190000–204999 (no shot in 199500–199700). Paper use-case shots:
+    200729 is pinned to val, and so are the detachment shots 201081/201085 (`PIN_VAL` default; moved from train to val in `ss75g_l48_spec3_h16` from leg 36014 on, 2026-11-10); 190735/190736 are pinned to train and val (the paper must not
+    call them held out, and the user does not want their training membership mentioned);
+    203213 is one of the 32 in-training skill shots.
+  - `act_global/<shot>.pt` = `{actuators_raw (float32), actuators_global (float16)}` with
+    `global = (raw - mu) / sd` from `act_global_stats.npz` (training-set stats; channels
+    with `present=False` are 0). The Frontier builder was not ported;
+    `scratch/fdp_eval_shots_20261103/build_actglobal.py` rebuilds entries from a
+    `{shot}_processed.h5` via `train_dynamics._raw_actuators`.
+  - `preprocessing_stats.pt` is per channel and dataset-wide (TS `log_standardize`,
+    CER/MSE `standardize`). cer_rot T01 and T03 have corrupt stats (mean ~-1e26, std
+    ~1e28), so the codec sees those two chords as a constant.
+- Raw HDF5 shots are not in the cache dir, but most raw files are on
+  `/tigerdata/EKOLEMEN/d3d_fusion_data/<shot>.h5` (readable from StellarAI login nodes).
+  Evals run with `IGNITE_EVAL_RAW_GT=0`.
+- New shots (FDP, `scripts/data_fetching_fdp/`, README there):
+  - `run_async.sh` (login node, `setsid nohup`) drives two campaigns: ascending
+    205000–207888 -> `models/ignite_fdp_205000_v4/frame_codes`, descending 189999→100000
+    -> `models/ignite_fdp_below190000_v4/frame_codes`. Since 2026-11-09 the plans also
+    cover the training cache's gap 194000–199999: ascending does 194000–196999 after
+    207888, descending does 199999→197000 after 180000 (tokens land in those two dirs).
+    Each fetch of a shot already on tigerdata leaves the old file as an old version
+    (~70 TB for 180000–199999); usage was 357/500 TB after support's purge on 11-09. Status:
+    `scratch/fdp_async_control/status.json`, `driver.log`. Restarted 2026-11-03 22:32
+    after a stall since 10-29 (about 110 shots encoded by then). These tokens are NOT
+    in the training cache or split yet; the user will add them to train/val later
+    (they also need `act_global` entries).
+  - CO2 below shot ~190000 (no MDSplus BCI path) comes from the PTDATA fallback
+    `DEN{R0,V1,V2,V3}UF`. Until 2026-11-08 `fetch_shot._repair_ptdata` replaced those
+    reads with an all-zero TDI `PTDATA2()` read, so CO2 was flat in every FDP shot
+    fetched before then that lacked BCI. Fixed (an all-zero TDI read never replaces
+    data); the staged read matches BCI (r >= 0.985, same scale). Existing token entries
+    are re-encoded by `backfill_act_global.py --co2-tend`. The kept read must carry a
+    `repaired:` tag: a leftover `defect:` note in the fetch log fails the shot in
+    `validate_pipeline.validate_fetch_log` (that failed 332 shots on 2026-11-08/09 and
+    stopped both campaigns at their then-cumulative 200-failure limit). Since 2026-11-09
+    a lane stops only on a run of failures: 40 of its last 50 finished shots
+    (`async_pipeline.RECENT_*`, `recent_failed` in `status.json`; normal is ~8/50).
+    A driver that restarts every 2 min with nothing in flight is at that limit. Every shot
+    checks the plan's `source_sha256` before fetching, so editing a pinned file
+    (`fetch_shot*.{py,sh}`, `mds_reader.py`, ...) fails each new shot until both plans
+    are updated: update them in the same step (this stopped both lanes 22:55-23:33 on
+    2026-11-09; 84 shots requeued). `supervise.sh` runs `reset_crashed.py` before each
+    driver start, which requeues BrokenProcessPool failures up to 3 times. From
+    2026-11-09 ~20:00 read-pool workers were SIGKILLed from outside (no OOM kill; cause
+    unknown); `fetch_shot_fast.sh` now reruns such a pass with one worker.
+  - `scratch/fdp_async_control/keeper.sh` (login-node loop, every 10 min, stop with
+    `touch .../STOP_KEEPER`) restarts `supervise.sh` and `renew_token.sh` if they die
+    and lists problems (no shot published for 2 h, a lane not `running`, token < 1 h,
+    TigerData > 480 TB) in `alerts_now.txt` / `ALERTS.log`. No crontab on StellarAI
+    and no ssh from compute nodes, so after a login-node reboot start `keeper.sh`
+    by hand (it starts the rest). After the 2026-11-10 maintenance (login node rebooted ~06:30)
+    this also needed `scorecard_watch.sh` restarted; in-flight shots resumed from
+    `fetched`, but tigerdata was slow for ~30 min (archive copies ~7 MB/s), which held up
+    the encode `srun` forks until the copies finished. The token is replaced only after it expires (about 20:43 daily),
+    so both lanes show `waiting_for_token` for about an hour before that (the pipeline
+    admits no shot with under 1 h left); the keeper alerts only if renewal fails or
+    is 20 min overdue.
+  - Archives owned by another user (kb0246, mode 600) cannot be replaced (rename gives
+    EIO); `async_pipeline.archive_job` now writes those to `d3d_fusion_data/fdp_refetch/`.
+  - The FDP token (`~/.fdp/token` -> `cache/d3d.token`) lasts 24 h and is renewed
+    automatically (from 2026-11-05) by `scratch/fdp_async_control/renew_token.sh`, a
+    login-node loop (log `renew_token.log`, stop with `touch .../STOP_RENEW`). It calls
+    `renew_token.py`, which answers pelican's credential-file password prompt through a
+    pseudo-terminal from `~/.config/pelican/.credential-password` (mode 600, written by
+    the user; never print it). pelican ignores `--no-password` and `--credential-file`
+    in `token setup` (7.26.3). If the refresh token expires, the user must log in again
+    in a terminal (`pixi run fdp login` in `fdp-demo`); the log then shows rc!=0.
+  - The controller's own scratch cap is 40 TB (`async_pipeline.py`, raised from 35 TB on
+    2026-11-05); the fileset quota is 50 TiB. Most of the fileset (20.9 TB of our 22.7 TiB)
+    is `ps9551/passive_micer/` (CER spectra, unrelated to IGNITE), not the FDP pipeline.
+  - A failed shot keeps only its logs and `report.json`; `drop_failed_h5` deletes its
+    H5s (the raw stays only while an archive job holds it). About a third to a half of
+    fetches fail (BrokenProcessPool in the FDP client, MDS errors).
+  - 199597 and 186114 (paper shots missing from the cache) are being fetched,
+    preprocessed and encoded by `scratch/fdp_eval_shots_20261103/run.sh <shot>` (logs
+    `<shot>.out`, `work/<shot>/`). Then: copy `work/<shot>/frame_codes/<shot>.pt` into
+    `ignite_prod_v4/frame_codes/`, run `build_actglobal.py work/<shot>`, and add both to
+    `val` in `runs/ss75g_l48_spec3_h16/split_shots.json` only (changing the split of a
+    running run reshuffles its 256 fixed val windows).
 
 Launch chain: `sbatch scripts/slurm_stellarai/launch_ss75g_<run>.sh` → exports env vars →
 `exec scripts/slurm_frontier/launch_ss75full.sh` → `train_dynamics.sh` (sources `CLUSTER_ENV`,
@@ -166,6 +273,19 @@ torchrun.
   | 48 layers, 4 nodes, accumulation 2 | 32 GPUs, job 6647 | 10.4 s | 78 GB |
 
   At 78 GB, depth is not limited by memory. A 48-layer checkpoint is 10 GB.
+- `ss75g_l48_spec3_h16` (job 10089, started 2026-11-03 ~18:00): 48 layers from scratch
+  with exactly `ss75g_spec3_h16`'s settings (LR 1e-3, warmup 100, rollout h16 w1 from
+  step 0, spec weight 3 via `mod_weights.json`, SNAPSHOT_EVERY 1000, STEPS 40000), via
+  `launch_ss75g_l48.sh` + env, 4 nodes, micro-batch 1 × accum 4 (bs 2 would exceed the
+  180 GB). 50.9 s/step, 119 GB/GPU, ~850 steps per 12 h leg. Chain further legs with
+  the SubmitLine of 13420 (`sacct -j 13420 -o SubmitLine%1500`) and `-d afterany:<prev>`.
+  From leg 12509 on it selects on `val_task` (`BEST_METRIC=task,SKILL_GUMBEL=3,
+  SKILL_EVERY=400`); from leg 13420 on also `CKPT_EVERY=100` (a 12 h leg is ~850 steps,
+  so saving every 200 lost up to ~2 h per timeout). Chain with 13420's SubmitLine.
+  The discriminator count is 7,709,843 (not 7,709,876).
+  The old `ss75g_l48` run (to step ~16800) was cancelled 2026-11-02.
+- Parameter counts: dynamics d1024×48 = 838,046,360; 15 v4 codecs = 129,358,000
+  (discriminators 7,709,876 extra, training only); total 967,404,360 ("about 1B").
 - `ss75g_l48` layouts. All keep the effective batch at 128, so legs of different sizes
   resume each other's `dynamics_latest.pt` in one chain:
 
@@ -205,6 +325,19 @@ quality. Over 24 scored checkpoints its rank correlation with scorecard skill is
     column.
   - Cost: about 33 min per shot at 48 layers. While a skill check runs, the NCCL
     timeout is 3 h, because ranks without a shot wait for the others.
+- `val_task` (2026-11-04), from the same rollouts (`eval_dynamics.task_skill`):
+  - RMSE skill against persistence (last seed frame held) of every recorded modality,
+    over the live frames only (`tend_all.json`). A modality whose codes never change
+    after the seed counts as not recorded and is skipped.
+  - State scored per family (`task_state`): slow-TS in physical units, time-mean per
+    channel, all channels; spectrograms as the time-mean frequency profile (F, C, freq);
+    filterscopes and cameras as channel means.
+  - Aggregate: median over shots per modality (at least 3 shots), then the mean over
+    modalities. Logged as `val_task`, `val_task_permod`, `val_task_shots`.
+  - `BEST_METRIC=task` selects on it. `SKILL_GUMBEL` (default 0) adds reveal noise to
+    these rollouts; with it set, `val_skill` no longer equals the scorecard's `skill`.
+  - Checked 2026-11-05: persistence scores exactly 0 on every modality, and a 1-GPU
+    launcher smoke run (job 12505) logs and selects on it.
 - `VAL_ROLLOUT_HORIZON` (default 8) logs the cheap `rollout_ce` at every validation.
   It is not yet known whether it tracks skill; compare it with `val_skill` before
   relying on it.
@@ -270,7 +403,21 @@ Spectrogram-weighted runs (from 2026-10-30):
 - Rollout loss helps: `ss75g_live_unroll` 14k–30k scores skill 0.19–0.24 and
   hallucination 0.653–0.664, against `ss75g_live_aug` (no rollout loss) at 30k/40k:
   0.18 and 0.69. Step 18000 is its best (skill 0.244, ECH response on 91% of shots).
-  The demo figures use `ss75g_live_unroll@18000`.
+  The original demo figures use `ss75g_live_unroll@18000`.
+- "One model for every job" (2026-11-03 presentation): `runs/soup_lu18_h16_30/
+  dynamics_step30000.pt`, the 1:1 weight average of `ss75g_live_unroll@18000` and
+  `ss75g_spec3_h16@30000` (`claude_scratch/avg_ckpt.py`). Gumbel 3, seeds 1–2:
+  spectrogram fcorr 0.807 (h16 0.850, lu18k 0.793), ECH-off dT_e on 204011 −0.40 keV,
+  201240 −0.87, torque-zero d|v_tor| −85 km/s. Only candidate good on all of them.
+- Gumbel reveal noise (`IGNITE_MASKGIT_GUMBEL=3`) is the fix for flat mode lines; all
+  current demo rollouts use it (archive tag `_g3`). CFG guidance needs `act_drop_p>0`,
+  which no current run has, and doubles the cost.
+- `val_loss` in `loss_history.jsonl` weights the 15 modalities equally, so the 33
+  profile tokens (4–5 per profile modality) carry 8/15 of it. Its rise after ~4k steps is
+  the profile tokens (TS T_e CE 2.5→5.3); token-weighted val CE falls 4.33→3.21 by ~14k
+  and then stays flat (3.21–3.26). Plot: `claude_scratch/loss_curve_tw.py` →
+  `demo_figures_live_unroll/loss/val_loss_per_token.png`. ~3.2 nats is far above 0
+  because spectrogram codes are mostly turbulent texture (87–91% flip per frame).
 - Inference: averaging the decoded outputs of N independent sampled rollouts (seeds) is
   the one free gain. Profile skill over a single rollout: +0.077 (N=2), +0.114 (4),
   +0.135 (8, better on 98% of shots). Expected frames (`mean__`) ruin spectrograms
@@ -293,10 +440,43 @@ Actuator counterfactuals must be physically possible (user requirement):
   alone.
 
 Demo and presentation material:
+- Figure sets in `/scratch/gpfs/EKOLEMEN/ps9551/ignite/demo_figures_live_unroll/`:
+  `single_chord/` (validation from h16@30000 8 seeds, scenarios from lu@18000, data
+  `ens8_g3/`) and `single_chord_soup/` (the soup, 4 seeds, data `ens4_soup/`). Rendered
+  by `_medoid_all.sh` (env `RUN_NAME STEP TAG N_SEEDS DATA_DIR FIG_DIR [VAL_RUN VAL_STEP
+  VAL_TAG]`), rollouts by `claude_scratch/chunk_submit.sh` + `demo_seed_rollouts.sh`.
+  Plotting on a login node needs `PYTHONPATH=/scratch/gpfs/EKOLEMEN/ps9551/ignite/pyvendor`
+  (seaborn).
+- Spectrograms show one seed: `--spectro_member medoid` (closest to the seed mean) or
+  `nearest:<modality>` (closest to the measurement on that modality; used for
+  `204011_validation_half_mhrseed.png` in both sets — say so when presenting).
+- Scenario figures mark the response time: `TIMESCALES` in `demo_controllability_fig.py`
+  (τ_φ for torque scenarios, τ_E for ECH, both 100 ms).
+- `balance:` torque removal also lowers P_inj (204011: ~11 → 8 MW), since the off beams
+  go to 0 and the counter beams only cancel the remaining torque.
 - `analysis/render_demo_figures.sh` re-renders everything from saved `*_data.npz` on CPU:
   - static figures: `demo_controllability_fig.py`
   - videos: `demo_rollout_video.py`
   - spectrogram channel choice: `demo_spectro_channels.py`
+
+Open items (state at 2026-11-03 22:40):
+- Paper `main.tex` (repo root, untracked; markup `\edit` blue, `\todoval` orange,
+  `\todo` red). Done: use-case shots (no "test"/"validation" wording for 200729),
+  initial state 1–2 s / prediction 2–6 s, "Evaluation shots" appendix, 1,209 tokens,
+  about 1B parameters with both size tables, 48 blocks, transformer decoders, MaskGIT
+  sampling with temperature and Gumbel reveal noise, scaling table removed, actuator
+  section written. The user does not want TODOs about updating results. Still
+  uncorrected: Introduction's "50,000 discharges / 100 hours", Results' "8,600", the
+  2018–2026 date range (cache is shots 190000–204999). Backups in `claude_scratch/main_pre_*.tex`.
+- Held duplicate demo jobs 10043, 10047 (name `rch`, archives already exist): ask before
+  cancelling.
+- Chains: `ss75g_spec3_h16` (leg 9552) and `ss75g_spec3_h8` (next leg 9905) keep running;
+  `ss75g_l48_spec3_h16` needs its next leg chained.
+- 9 stale `.1899xx.h5.async-descending-*.partial` files (~95 GB) in
+  `/tigerdata/EKOLEMEN/d3d_fusion_data/`: ours, unneeded, delete only if the user agrees.
+- Uncommitted: `analysis/demo_controllability_fig.py` (τ_E, `nearest:` seed choice),
+  `scripts/data_fetching_fdp/async_pipeline.py` (archive redirect), CLAUDE.md. Commit
+  only when the user asks.
 
 ## Conventions
 
