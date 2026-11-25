@@ -204,6 +204,49 @@ def labeller_text(labeller: str, ready, trees, freeze) -> tuple[dict, list[str]]
             "Unlabelled tracks and abstentions (uncertain, no rotation, q_min above) are not written.",
         ]
         return source, note
+    if labeller == "surrogate-ring":
+        p_confs = sorted(
+            {
+                round(float(got.info["surrogate_p_conf"]), 4)
+                for _, got in ready
+                if "surrogate_p_conf" in got.info
+            }
+        )
+        shas = sorted(
+            {
+                str(got.info["surrogate_sha256"])
+                for _, got in ready
+                if got.info.get("surrogate_sha256")
+            }
+        )
+        p_thr = p_confs[0] if len(p_confs) == 1 else (p_confs or [0.55])
+        source = {
+            "labels": "omnimode 1.67M Causal RoPE-SwiGLU Ring Transformer surrogate "
+            "(option_a_rt_blocked_ring, 5-fold x 3-seed ensemble, TokEye 1.0 front end)",
+            "inputs": "21 Mirnov probes (all 16 phi=322 deg poloidal ring probes + 5 other "
+            "toroidal midplane probes) and Ip; zero EFIT, zero CER/ZIPFIT rotation, zero ECE/CO2/Thomson",
+            "mirnov_rate": "FDP holds most shots' Mirnov at 200 kHz (the D digitizer's ~10 s setting); "
+            "it is linearly upsampled to omnimode's 500 kHz grid, as omnimode's own corpus was, so "
+            "those shots carry nothing above 100 kHz",
+            "equilibrium": "none (equilibrium-free surrogate)",
+            "p_conf": p_thr,
+            "surrogate_sha256": shas,
+            "freeze": freeze,
+            "status": "proposed, not checked: no expert reference set scores this run",
+        }
+        note = [
+            (
+                "Proposed, not checked: model output of omnimode's equilibrium-free Causal "
+                "RoPE-SwiGLU Ring Transformer surrogate (5-fold x 3-seed ensemble), run on FDP "
+                "Mirnov + Ip inputs. Only a shot with a tier above unverified was audited."
+            ),
+            (
+                f"Tracks with calibrated top probability below p_conf ({p_thr}) are not written "
+                "as present spans and paint bit 7 (not_observable) where no labelled mode of the "
+                "same n is present."
+            ),
+        ]
+        return source, note
     eq = Counter()  # shots per equilibrium source any of their tracks used
     for _, got in ready:
         eq.update({str(v) for v in got.info.get("eq_sources") or ()})
@@ -212,6 +255,9 @@ def labeller_text(labeller: str, ready, trees, freeze) -> tuple[dict, list[str]]
         "(<shot>.json, .tracks.parquet, .frames.parquet)",
         "inputs": "Mirnov (wall pair, poloidal pairs M3/M5/M89, six toroidal probes), Ip, the er "
         "equilibrium ladder and CER rotation (ZIPFIT TROTFIT); no ECE, no CO2",
+        "mirnov_rate": "FDP holds most shots' Mirnov at 200 kHz (the D digitizer's ~10 s setting); "
+        "it is linearly upsampled to omnimode's 500 kHz grid, as omnimode's own corpus was, so "
+        "those shots carry nothing above 100 kHz",
         "equilibrium": "per track, the first rung with slices of EFIT02ER, CAKE, EFIT02 or "
         "EFITRT2 (the last two at half p); CAKE is absent from an all-shot FDP run",
         "eq_sources_shots": dict(eq),
@@ -244,12 +290,32 @@ def cmd_publish(args) -> None:
         {str((got.info.get("inputs") or {}).get("tree")) for _, got in ready}
     )
     source, note = labeller_text(args.labeller, ready, trees, freeze)
-    rules = [
-        "harmonics are not labelled: a track with harm true is dropped, an independent m/n stays",
-        "scope |n| = 1, 2, 3 with their m; a later redesign adds the n>3 and n=0 classes",
-        "only labelled modes are written (status m/n, MAP class at P >= 0.9 inside the gate)",
-        "amplitudes are uncalibrated and not carried",
-    ]
+    if args.labeller == "surrogate-ring":
+        rules = [
+            "harmonics are not labelled: a track with harm true is dropped, an independent m/n stays",
+            "scope |n| = 1, 2, 3 with their m",
+            (
+                "equilibrium-free 1.67M Causal RoPE-SwiGLU Ring Transformer (5-fold x 3-seed ensemble) "
+                "scores every candidate track; tracks with calibrated P >= p_conf (default 0.55) are written "
+                "with source='surrogate_ring' and confidence=P"
+            ),
+            (
+                "a candidate track whose calibrated probability falls below p_conf paints bit 7 "
+                "(not_observable) where no labelled mode of its n is present"
+            ),
+            "amplitudes are uncalibrated and not carried",
+        ]
+    else:
+        rules = [
+            "harmonics are not labelled: a track with harm true is dropped, an independent m/n stays",
+            "scope |n| = 1, 2, 3 with their m; a later redesign adds the n>3 and n=0 classes",
+            "only labelled modes are written (status m/n, MAP class at P >= 0.9 inside the gate)",
+            (
+                "a track kept but unmodelled for want of an equilibrium (no tree, or no slice within 30 ms) "
+                "makes its time not observable (bit 7) where no labelled mode of its n is present"
+            ),
+            "amplitudes are uncalibrated and not carried",
+        ]
     for event in EVENTS:
         out = Path(args.out_root) / event / args.run
         meta = fdp.write(
@@ -351,7 +417,7 @@ def main(argv=None) -> None:
     u.add_argument("--run", required=True)
     u.add_argument(
         "--labeller",
-        choices=("port-v6", "redesign"),
+        choices=("port-v6", "redesign", "surrogate-ring"),
         default="port-v6",
         help="which omnimode labeller wrote --labels, for meta.json's source (default %(default)s)",
     )

@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""MHD mode labels (toroidal n, with m/n) for every DIII-D plasma shot 185000-204999, on StellarAI.
+"""MHD mode labels (toroidal n, with m/n) for every DIII-D plasma shot from 151100 on, on StellarAI.
 
 The labeller is omnimode's redesign (PlasmaControl/integratedmode, branch ``labeller-redesign``),
 variant ``ermap-magrot`` with the TokEye 1.0 front end: Mirnov, Ip, the "er" EFIT ladder and CER
@@ -7,10 +7,11 @@ rotation; no ECE, no CO2. This script fetches those inputs over FDP, in omnimode
 (``labeler.modes.fetch``), and runs omnimode's own commands on them; nothing of the labeller is
 reimplemented. Runbook: ``docs/labeler/mode_fdp_allshots.md``.
 
-The shot list (``shots``) is the AE/ELM candidates (``ae_fdp_1ms/candidates.csv``) in
-185000-204999 minus omnimode's sealed lists (``protocol/heldout_v1.txt``, ``heldout_v2.txt``,
-``quarantine_v2.txt``, and ``seal.held_out()``/``pools.quarantined()``), filtered inside the
-omnimode venv. Only counts are printed; no sealed shot is ever in a list, a log or a file here.
+The shot list (``shots``) is the AE/ELM candidates (``ae_fdp_1ms/candidates.csv``) from
+151100 on (all 14 probes in FDP from about 151420; 151100-151350 have no Mirnov) minus
+omnimode's sealed lists (``protocol/heldout_v1.txt``, ``heldout_v2.txt``,
+``quarantine_v2.txt``, and ``seal.held_out()``/``pools.quarantined()``), filtered inside
+the omnimode venv. Only counts are printed; no sealed shot is ever in a list, a log or a file here.
 
 Subcommands, each resumable:
 
@@ -65,17 +66,38 @@ sys.path.insert(0, str(REPO / "src"))
 from labeler.modes import fetch as F
 
 LABELER_ROOT = ae.LABELER_ROOT
-ROOT = Path(os.environ.get("MODE_FDP_ROOT", LABELER_ROOT / "mode_fdp"))
-OMNIMODE_REPO = Path(
-    os.environ.get("OMNIMODE_REPO", "/scratch/gpfs/EKOLEMEN/nc1514/integratedmode")
-)
+MODE = os.environ.get("MODE_FDP_MODE", "surrogate")
+SURROGATE_STORE_NAME = "B0.5-v6-a0.01-fzv6-surrogate-ring"
+RUN_SURROGATE = "omnimode_surrogate_ring_fdp_1ms"
+RUN_REDESIGN = "omnimode_ermap_magrot_fdp_1ms"
+SURROGATE_P_CONF = float(os.environ.get("SURROGATE_P_CONF", "0.55"))
+
+
+def _default_root(mode: str) -> Path:
+    if "MODE_FDP_ROOT" in os.environ:
+        return Path(os.environ["MODE_FDP_ROOT"])
+    return LABELER_ROOT / ("mode_fdp_surrogate" if mode == "surrogate" else "mode_fdp")
+
+
+def _default_omnimode_repo() -> Path:
+    if "OMNIMODE_REPO" in os.environ:
+        return Path(os.environ["OMNIMODE_REPO"])
+    omni = Path("/scratch/gpfs/EKOLEMEN/nc1514/omnimode")
+    return omni if omni.is_dir() else Path("/scratch/gpfs/EKOLEMEN/nc1514/integratedmode")
+
+
+ROOT = _default_root(MODE)
+OMNIMODE_REPO = _default_omnimode_repo()
 CANDIDATES = LABELER_ROOT / "ae_fdp_1ms/candidates.csv"
 REFERENCE = Path("/scratch/gpfs/EKOLEMEN/D3D/signals")
-FIRST, LAST = 185000, 204999
+#: The listed range (inclusive; LAST None = the newest candidate). 185000-204999 until
+#: 2026-11-16: that is only omnimode's FRESH_RANGE (where its sealed lists can lie), not a
+#: data limit. Before ~151000 FDP holds 4 of the 6 toroidal probes.
+FIRST, LAST = 151100, None
 VARIANT = "ermap-magrot"
 SEALED_FILES = ("heldout_v1.txt", "heldout_v2.txt", "quarantine_v2.txt")
 WEIGHTS_NAME = "big_tf_unet_251210.pt"
-RUN = "omnimode_ermap_magrot_fdp_1ms"
+RUN = RUN_SURROGATE if MODE == "surrogate" else RUN_REDESIGN
 JOBS = {
     name: REPO / "scripts" / "labeler" / f"mode_fdp_{name}.sbatch"
     for name in ("extract", "masks", "labels", "publish")
@@ -83,7 +105,8 @@ JOBS = {
 #: Stage findings a rerun would repeat.
 FINAL_STAGE = {"no_view", "no_mirnov", "no_ip"}
 #: Extract findings worth another try (the rest are the shot's own: no probe, a wrong rate).
-RETRY_EXTRACT = {"no_staged_file", "extract_error"}
+#: `mirnov_rate`: 200 kHz shots refused before upsampling was allowed (2026-11-15) restage.
+RETRY_EXTRACT = {"no_staged_file", "extract_error", "mirnov_rate"}
 #: A labelled shot whose info record says this is retried by ``redo`` and keeps its corpus file.
 RETRY_LABEL = ("no TokEye mask", "TokEye peaks failed", "read error")
 SEAL_PY = r"""
@@ -115,8 +138,17 @@ def _set_root(root: Path) -> None:
     global ROOT
     ROOT = Path(root)
     ae.ROOT = ROOT  # ae.log and ae.last_status write and read <root>/logs
+    _STORE.clear()
 
 
+def _set_mode(mode: str, root: Path | None = None) -> None:
+    global MODE, RUN
+    MODE = mode
+    RUN = RUN_SURROGATE if mode == "surrogate" else RUN_REDESIGN
+    _set_root(root if root is not None else _default_root(mode))
+
+
+_STORE: list[Path] = []
 _set_root(ROOT)
 
 
@@ -133,6 +165,7 @@ def omnimode_env() -> dict[str, str]:
         "OMNIMODE_FEATURES": str(none / "features"),
         "OMNIMODE_LABELER_ROOT": str(none / "labeler"),
         "OMNIMODE_TOKEYE_WEIGHTS": str(ROOT / "tokeye" / WEIGHTS_NAME),
+        "OMNIMODE_SURROGATE_WEIGHTS": str(ROOT / "surrogate_ring"),
     }
 
 
@@ -155,11 +188,10 @@ def run_omnimode(argv: list[str]) -> str:
     return out.stdout.strip()
 
 
-_STORE: list[Path] = []
-
-
 def store_dir() -> Path:
-    """The label store omnimode's batch writes for this root and variant."""
+    """The final label store for this root and mode."""
+    if MODE == "surrogate":
+        return ROOT / "omnimode" / "labels" / SURROGATE_STORE_NAME
     if not _STORE:
         _STORE.append(Path(run_omnimode(["-c", STORE_PY]).splitlines()[-1]))
     return _STORE[0]
@@ -228,7 +260,11 @@ def disk_gb(*folders: Path) -> float:
 
 def cmd_shots(args) -> None:
     cands = sorted(
-        {s for s, _ in ae.read_list(Path(args.candidates)) if FIRST <= s <= LAST}
+        {
+            s
+            for s, _ in ae.read_list(Path(args.candidates))
+            if FIRST <= s and (LAST is None or s <= LAST)
+        }
     )
     ROOT.mkdir(parents=True, exist_ok=True)
     src = ROOT / ".candidates_in_range.txt"
@@ -241,7 +277,7 @@ def cmd_shots(args) -> None:
         src.unlink(missing_ok=True)
     n_in, n_out = map(int, out.split()[-2:])
     print(
-        f"{n_in} candidate shots in {FIRST}-{LAST}; {n_out} listed after omnimode's sealed "
+        f"{n_in} candidate shots in {FIRST}-{LAST or 'latest'}; {n_out} listed after omnimode's sealed "
         f"lists -> {ROOT / 'shots.txt'}"
     )
 
@@ -276,18 +312,19 @@ def listing(base: str) -> dict[str, int]:
 
 
 def wanted(
-    files: dict[str, int], index: dict, shot: int
+    files: dict[str, int], index: dict, shot: int, *, surrogate: bool = False
 ) -> tuple[dict[str, str], list[str]]:
     """`({view path: local path}, missing points)`: the PTDATA files holding the Mirnov probes
-    and Ip (through the shot's ``meta/index.json``), and each tree of `F.TREES` from one layout
-    (``mdsplus/shots`` first), placed under ``mdsplus/shots/`` where MDSplus will look."""
+    and Ip (through the shot's ``meta/index.json``), and (when `surrogate` is false) each tree
+    of `F.TREES` from one layout (``mdsplus/shots`` first), placed under ``mdsplus/shots/``."""
 
     def ext(value: str) -> str:
         value = str(value).upper()
         return value if value.startswith(".") else "." + value
 
     pt = {k.lower(): ext(v) for k, v in (index.get("pointname_ext") or {}).items()}
-    names = [*F.POINTS.values(), F.IP_POINT]
+    points = F.RING_POINTS if surrogate else F.POINTS
+    names = [*points.values(), F.IP_POINT]
     missing = [n for n in names if n.lower() not in pt]
     exts = {pt[n.lower()] for n in names if n.lower() in pt}
     out = {
@@ -297,6 +334,8 @@ def wanted(
         and "." in rel
         and ext(rel.rsplit(".", 1)[1]) in exts
     }
+    if surrogate:
+        return out, missing
     for tree in F.TREES:
         layouts: dict[str, dict[str, str]] = {}
         for rel in files:
@@ -358,8 +397,10 @@ def stage_one(shot: int, streams: int) -> dict:
             files["meta/index.json"],
         )
         index = json.loads((part / "meta" / "index.json").read_text())
-        todo, missing = wanted(files, index, shot)
-        if all(F.POINTS[row] in missing for row in F.TOROIDAL):
+        use_surr = MODE == "surrogate"
+        todo, missing = wanted(files, index, shot, surrogate=use_surr)
+        points = F.RING_POINTS if use_surr else F.POINTS
+        if all(points[row] in missing for row in F.TOROIDAL):
             shutil.rmtree(part, ignore_errors=True)
             return {"shot": shot, "status": "no_mirnov", "missing": missing}
         if F.IP_POINT in missing:
@@ -450,8 +491,10 @@ def submit_chain(
     and new for its list (omnimode: never resubmit a subset of an array)."""
     env = {
         "LIST": str(path),
+        "MODE_FDP_MODE": MODE,
         "MODE_FDP_ROOT": str(ROOT),
         "OMNIMODE_REPO": str(OMNIMODE_REPO),
+        "SURROGATE_P_CONF": str(SURROGATE_P_CONF),
         "LABEL_ARGS": "--force" if force else "",
     }
     ids, dep = [], None
@@ -614,12 +657,16 @@ def cmd_stage(args) -> None:
 def extract_one(job: tuple) -> dict:
     """One shot in a fresh worker process (``maxtasksperchild=1``: the PTDATA engine keeps its
     first configuration); the stage folder goes unless the shot will be restaged or `keep`."""
-    shot, root, keep = job
+    if len(job) == 3:
+        shot, root, keep = job
+        use_surr = False
+    else:
+        shot, root, keep, use_surr = job
     _set_root(Path(root))
     dest = ROOT / "stage" / str(shot)
     if not (dest / "meta" / "stage.json").exists():
         return {"shot": shot, "status": "no_staged_file"}
-    row = _extract(shot, dest)
+    row = _extract(shot, dest, surrogate=use_surr)
     if (
         not keep
         and row["status"] not in RETRY_EXTRACT
@@ -629,13 +676,14 @@ def extract_one(job: tuple) -> dict:
     return row
 
 
-def _extract(shot: int, dest: Path) -> dict:
+def _extract(shot: int, dest: Path, *, surrogate: bool = False) -> dict:
     F.use_local_stage(dest)
     t0 = time.monotonic()
     row: dict = {"shot": shot}
+    points = F.RING_POINTS if surrogate else F.POINTS
     try:
         records, errors = {}, {}
-        for r, name in F.POINTS.items():
+        for r, name in points.items():
             try:
                 t, y = F.read_ptdata(name, shot)
             except Exception as error:  # noqa: BLE001 - a dead or absent probe is a NaN row
@@ -647,6 +695,7 @@ def _extract(shot: int, dest: Path) -> dict:
                 errors[name] = f"data {y.shape}, times {t.shape}"
         try:
             times, Y, rows = F.assemble(records)
+            native_khz = round(F.reference_rate(records)[1] / 1e3, 1)
         except F.RateError as error:
             return {
                 **row,
@@ -670,17 +719,18 @@ def _extract(shot: int, dest: Path) -> dict:
                 "status": "no_ip",
                 "error": f"{type(error).__name__}: {error}"[:300],
             }
-        inputs = ROOT / "omnimode" / "inputs"
-        eq = {}
-        for tree in F.EQ_TREES:
-            try:
-                F.save_npz(inputs / tree / f"{shot}.npz", F.read_eq(tree, shot))
-                eq[tree] = "ok"
-            except Exception as error:  # noqa: BLE001 - a tree that did not run: next rung
-                eq[tree] = f"{type(error).__name__}: {error}"[:160]
-        rot, rot_errors = F.read_rot(shot)
-        if rot:
-            F.save_npz(inputs / "rot" / f"{shot}.npz", rot)
+        eq, rot, rot_errors = {}, {}, {}
+        if not surrogate:
+            inputs = ROOT / "omnimode" / "inputs"
+            for tree in F.EQ_TREES:
+                try:
+                    F.save_npz(inputs / tree / f"{shot}.npz", F.read_eq(tree, shot))
+                    eq[tree] = "ok"
+                except Exception as error:  # noqa: BLE001 - a tree that did not run: next rung
+                    eq[tree] = f"{type(error).__name__}: {error}"[:160]
+            rot, rot_errors = F.read_rot(shot)
+            if rot:
+                F.save_npz(inputs / "rot" / f"{shot}.npz", rot)
         # the corpus file last: it marks the shot extracted (`clean` then frees its stage folder)
         nbytes = F.write_corpus(
             F.corpus_path(ROOT / "corpus", shot), times, Y, rows, ip_t, ip_a
@@ -690,6 +740,7 @@ def _extract(shot: int, dest: Path) -> dict:
         return {
             **row,
             "status": "ok",
+            "mirnov_khz": native_khz,
             "probes": rows,
             "probe_errors": errors,
             "span_ms": span,
@@ -711,8 +762,9 @@ def cmd_extract(args) -> None:
     from multiprocessing import Pool
 
     shots = read_shots(args.list)
+    use_surr = MODE == "surrogate"
     jobs = [
-        (s, str(ROOT), args.keep_stage)
+        (s, str(ROOT), args.keep_stage, use_surr)
         for s in shots
         if not F.corpus_path(ROOT / "corpus", s).exists()
     ]
@@ -749,13 +801,18 @@ def cmd_submit(args) -> None:
 
 
 def clean(store: Path, *, keep_mirnov: bool = False) -> dict:
-    """Delete the corpus file of each labelled shot whose label is final (not `retryable`)."""
+    """Delete the corpus file of each labelled shot whose label is final (not `retryable`).
+    A label older than the shot's corpus file, or than its last staging, is stale (a shot
+    restaged after an extract failure keeps its old no-window label until its labels job
+    runs): its corpus file and stage folder wait for that job."""
     corpus = ROOT / "corpus"
     counts = Counter()
     gb = 0.0
     for path in sorted(corpus.glob("*_processed.h5")) if corpus.exists() else []:
-        info = label_info(int(path.name.split("_")[0]), store)
-        if info is None:
+        shot = int(path.name.split("_")[0])
+        info = label_info(shot, store)
+        label = store / f"{shot}.json"
+        if info is None or label.stat().st_mtime < path.stat().st_mtime:
             counts["waiting"] += 1
         elif retryable(info):
             counts["kept_for_redo"] += 1
@@ -770,13 +827,25 @@ def clean(store: Path, *, keep_mirnov: bool = False) -> dict:
             gb += size / 1e9
             counts["deleted"] += 1
     # a stage folder whose shot is extracted or labelled (an extract job killed before it
-    # deleted the folder): nothing will read it again
+    # deleted the folder): nothing will read it again. One staged after its last extract
+    # row is waiting for an extract job, whatever its (stale) label says.
     stage = ROOT / "stage"
+    staged, extracted = ae.last_status("stage"), ae.last_status("extract")
+
+    def awaiting_extract(shot: int) -> bool:
+        st = staged.get(shot)
+        if st is None:
+            return False
+        ex = extracted.get(shot)
+        return ex is None or str(ex.get("t", "")) < str(st.get("t", ""))
+
     for folder in sorted(stage.iterdir()) if stage.exists() else []:
         if not folder.name.isdigit() or not ae.inside(folder, stage):
             continue
         shot = int(folder.name)
-        if F.corpus_path(corpus, shot).exists() or (store / f"{shot}.json").exists():
+        if F.corpus_path(corpus, shot).exists() or (
+            (store / f"{shot}.json").exists() and not awaiting_extract(shot)
+        ):
             gb += disk_gb(folder)
             shutil.rmtree(folder, ignore_errors=True)
             counts["stage_deleted"] += 1
@@ -831,11 +900,16 @@ def cmd_status(args) -> None:
         if (ROOT / "corpus").exists()
         else []
     )
-    print(f"listed {len(shots)}")
-    print(f"stage   {dict(staged)}; shots staged with each tree {dict(trees)}")
-    print(
-        f"extract {dict(extracted)}; equilibria read {dict(eq)}; rotation {dict(rot)}"
-    )
+    print(f"mode    {MODE} (root {ROOT}, store {store})")
+    print(f"listed  {len(shots)}")
+    if MODE == "surrogate":
+        print(f"stage   {dict(staged)}")
+        print(f"extract {dict(extracted)}")
+    else:
+        print(f"stage   {dict(staged)}; shots staged with each tree {dict(trees)}")
+        print(
+            f"extract {dict(extracted)}; equilibria read {dict(eq)}; rotation {dict(rot)}"
+        )
     print(f"masks   {n_masks} files")
     print(f"labels  {dict(labels.most_common())}")
     print(
@@ -847,11 +921,16 @@ def cmd_status(args) -> None:
 # ------------------------------------------------------------------ compare (pilot check)
 
 
-def compare_shot(ours: Path, ref: Path, window_s: tuple[float, float]) -> list[dict]:
+def compare_shot(
+    ours: Path, ref: Path, window_s: tuple[float, float], *, surrogate: bool | None = None
+) -> list[dict]:
     """Each fetched row against the full corpus over `window_s`: correlation, rms of the
     difference over the reference's rms, and the sample offset that aligns them best."""
     import h5py
 
+    use_surr = (MODE == "surrogate") if surrogate is None else surrogate
+    check_rows = F.RING_ROWS if use_surr else F.ROWS
+    check_points = F.RING_POINTS if use_surr else F.POINTS
     out = []
     with h5py.File(ours, "r") as a, h5py.File(ref, "r") as b:
         xa, xb = a["mirnov/xdata"], b["mirnov/xdata"]
@@ -862,20 +941,20 @@ def compare_shot(ours: Path, ref: Path, window_s: tuple[float, float]) -> list[d
         n = int((window_s[1] - window_s[0]) * fb)
         if ia < 0 or ib < 0 or ia + n > xa.shape[0] or ib + n > xb.shape[0]:
             return [{"row": None, "note": f"window {window_s} outside a record"}]
-        for row in F.ROWS:
+        for row in check_rows:
             ya = np.asarray(
                 a["mirnov/ydata"][row, ia - 5 : ia + n + 5], dtype=np.float64
             )
             yb = np.asarray(b["mirnov/ydata"][row, ib : ib + n], dtype=np.float64)
             if not (np.isfinite(yb).all() and np.isfinite(ya).all()) or yb.std() == 0:
-                out.append({"row": row, "point": F.POINTS[row], "note": "NaN or flat"})
+                out.append({"row": row, "point": check_points[row], "note": "NaN or flat"})
                 continue
             best = max(range(11), key=lambda k: np.corrcoef(ya[k : k + n], yb)[0, 1])
             seg = ya[best : best + n]
             out.append(
                 {
                     "row": row,
-                    "point": F.POINTS[row],
+                    "point": check_points[row],
                     "offset": best - 5,
                     "corr": round(float(np.corrcoef(seg, yb)[0, 1]), 5),
                     "rel_rms": round(float(np.std(seg - yb) / np.std(yb)), 5),
@@ -918,25 +997,42 @@ def cmd_compare(args) -> None:
 
 def cmd_publish(args) -> None:
     store = store_dir()
+    run_name = args.run or RUN
+    labeller = "surrogate-ring" if MODE == "surrogate" else "redesign"
     env = {
         "STORE": str(store),
         "SHOTS": str(ROOT / "shots.txt"),
-        "RUN": args.run,
+        "RUN": run_name,
+        "LABELLER": labeller,
         "OUT_ROOT": str(ROOT / "publish"),
+        "MODE_FDP_MODE": MODE,
         "MODE_FDP_ROOT": str(ROOT),
     }
     job = sbatch(JOBS["publish"], env)
     print(
-        f"publish job {job}: {store} -> {ROOT / 'publish'}/<event>/{args.run}; then\n"
+        f"publish job {job}: {store} -> {ROOT / 'publish'}/<event>/{run_name} ({labeller}); then\n"
         f"  rsync -a {ROOT / 'publish'}/ {ae.DEV}/"
     )
 
 
 def main(argv=None) -> None:
+    global SURROGATE_P_CONF
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    p.add_argument("--root", type=Path, default=None, help=f"run root (default {ROOT})")
+    p.add_argument(
+        "--mode",
+        choices=("surrogate", "redesign"),
+        default=MODE,
+        help="labelling pipeline: surrogate (Ring Transformer, Mirnov+Ip only) or redesign (ermap-magrot)",
+    )
+    p.add_argument("--root", type=Path, default=None, help="run root (default depends on --mode)")
+    p.add_argument(
+        "--p-conf",
+        type=float,
+        default=SURROGATE_P_CONF,
+        help="calibrated probability gate for surrogate mode (default %(default)s)",
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("shots")
     s.add_argument("--candidates", type=Path, default=CANDIDATES)
@@ -985,10 +1081,10 @@ def main(argv=None) -> None:
     s.add_argument("--t0", type=float, default=1.0, help="window start (s)")
     s.add_argument("--seconds", type=float, default=0.5)
     s = sub.add_parser("publish")
-    s.add_argument("--run", default=RUN)
+    s.add_argument("--run", default=None)
     args = p.parse_args(argv)
-    if args.root is not None:
-        _set_root(args.root)
+    SURROGATE_P_CONF = float(args.p_conf)
+    _set_mode(args.mode, args.root)
     {
         "shots": cmd_shots,
         "pilot": cmd_pilot,

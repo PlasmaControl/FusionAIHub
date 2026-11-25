@@ -1,20 +1,25 @@
 # Label every shot's MHD modes with omnimode (StellarAI)
 
-Label the MHD modes (toroidal n, with m/n) of every DIII-D plasma shot from 185000 to 204999 with
-omnimode's redesigned labeller, then publish the 1 ms databases of `fdp_labels.md` to
+Label the MHD modes (toroidal n, with m/n) of every DIII-D plasma shot from 151100 on with
+omnimode's equilibrium-free **1.67M Causal RoPE-SwiGLU Ring Transformer surrogate** (default
+`--mode surrogate`), then publish the 1 ms databases of `fdp_labels.md` to
 `/projects/EKOLEMEN/tokamaksi/diiid/dev/`. Trigger: "label all the modes on StellarAI" or "run
 the all-shot mode labels".
 
-- **Labeller**: omnimode (`PlasmaControl/integratedmode`, branch `labeller-redesign`, 7205c13 or
-  later), variant `ermap-magrot`, TokEye 1.0 front end. The label store is
-  `labels/B0.5-v6-a0.01-fzv6-ermap-magrot/`.
-- **Inputs**: 14 Mirnov probes (the wall pair, the M3, M5 and M89 poloidal pairs, six toroidal
-  probes), Ip, the EFIT02ER, EFIT02 and EFITRT2 trees, and CER rotation (ZIPFIT01 and ZIPFIT02
-  TROTFIT). No ECE, no CO2, no CAKE.
-- **Route**: FDP's per-shot views. The login node downloads each shot's native files (about
-  1 min a shot). A CPU job turns them into omnimode's formats (`labeler.modes.fetch`). A GPU job
-  makes the TokEye masks. A CPU array runs `omnimode batch`. Nothing in the labeller is
-  reimplemented here.
+- **Labeller (default `--mode surrogate`)**: TokEye 1.0 track finder (`omnimode batch --variant ermap-magrot`,
+  with zero EFIT/rotation inputs) followed immediately by the 5-fold × 3-seed Ring Transformer
+  ensemble (`labeler.modes.surrogate`, `scripts/labeler/mode_fdp_surrogate.py`, `p_conf = 0.55`).
+  The label store is `labels/B0.5-v6-a0.01-fzv6-surrogate-ring/` under
+  `$LABELER_ROOT/mode_fdp_surrogate/`.
+  *(Legacy physics mode `--mode redesign` runs `ermap-magrot` with EFIT02ER/EFIT02/EFITRT2 +
+  ZIPFIT01/02 into `$LABELER_ROOT/mode_fdp/`.)*
+- **Inputs (surrogate mode)**: **21 Mirnov probes** (all 16 $\phi = 322^\circ$ poloidal ring
+  probes + 5 other midplane toroidal probes) and `Ip`. **Zero EFIT, zero CER/ZIPFIT rotation,
+  zero ECE, zero CO2, zero Thomson, zero CAKE.**
+- **Route**: FDP's per-shot views. The login node downloads each shot's Mirnov + Ip PTDATA files.
+  A CPU job builds `<corpus>/<shot>_processed.h5` (`labeler.modes.fetch`). A GPU job makes the
+  TokEye masks. A CPU array runs `omnimode batch` (TokEye track-finding) and scores every
+  candidate `|n| = 1-3` track with the Ring Transformer ensemble (~0.2 s/shot on CPU).
 - **Driver**: `scripts/labeler/mode_all_shots.py`. The jobs are `scripts/labeler/mode_fdp_*.sbatch`,
   and all of them source `mode_fdp_env.sh`.
 
@@ -58,13 +63,16 @@ uv run --no-project --python 3.13 --with tokeye==1.0.0 --with torch==2.9.1 --wit
 cd /scratch/gpfs/EKOLEMEN/nc1514/FusionAIHub
 ```
 
-Copy the TokEye weights to scratch. Compute nodes do not mount `/projects`. omnimode checks the
-same sha256 when it loads them.
+Copy the TokEye and Ring Transformer weights to scratch. Compute nodes do not mount `/projects`.
+Both loaders verify `SHA256SUMS`.
 
 ```bash
-mkdir -p "$MODE_FDP_ROOT/tokeye"
+export MODE_FDP_ROOT=$LABELER_ROOT/mode_fdp_surrogate   # default for --mode surrogate
+mkdir -p "$MODE_FDP_ROOT/tokeye" "$MODE_FDP_ROOT/surrogate_ring"
 rsync -a /projects/EKOLEMEN/tokamaksi/diiid/models/tokeye/ "$MODE_FDP_ROOT/tokeye/"
 (cd "$MODE_FDP_ROOT/tokeye" && sha256sum -c SHA256SUMS)
+rsync -a /projects/EKOLEMEN/tokamaksi/diiid/models/omnimode_surrogate_ring/ "$MODE_FDP_ROOT/surrogate_ring/"
+(cd "$MODE_FDP_ROOT/surrogate_ring" && sha256sum -c SHA256SUMS)
 ```
 
 ## 1. The shot list
@@ -74,8 +82,12 @@ pixi run --frozen -e fdp python scripts/labeler/mode_all_shots.py shots
 ```
 
 The source is the AE/ELM candidates (`$LABELER_ROOT/ae_fdp_1ms/candidates.csv`: every shot
-with a pulse longer than 0.1 s and |Ip| above 100 kA) from 185000 to 204999, minus the sealed
-lists. The command prints two counts and writes `$MODE_FDP_ROOT/shots.txt`.
+with a pulse longer than 0.1 s and |Ip| above 100 kA) from 151100 on, minus the sealed
+lists. Until 2026-11-16 the list was 185000-204999, omnimode's `FRESH_RANGE` (where its sealed
+lists can lie), which is not a data limit. A 2026-11-16 index check found all 14 probes, Ip and
+at least EFITRT2 from about 151420 to 207000. Before about 151000 FDP holds 4 of the 6 toroidal
+probes, and 151100-151350 have no Mirnov. Older shots are 200 kHz; from about 205000 they are
+500 kHz over 10 s. The newest candidates (208000 on) have no data in FDP yet. The command prints two counts and writes `$MODE_FDP_ROOT/shots.txt`.
 
 ## 2. Pilot
 
@@ -102,12 +114,22 @@ Check these before the full run. If any check fails, stop and report:
 - **`status`, stage line.** Every shot is `staged`, and every tree (`efit02er`, `efit02`,
   `efitrt2`, `zipfit01`, `zipfit02`) shows up in most shots. A tree that is never staged means
   the views keep it somewhere `wanted()` does not look. Without the EFIT trees no mode gets an m.
-- **`status`, extract line.** It reads `ok`, with equilibria read for most shots. A
-  `mirnov_rate` status means a probe is not sampled at 500 kHz. Report it; do not resample.
+- **`status`, extract line.** It reads `ok`, with equilibria read for most shots. FDP holds
+  most shots' Mirnov at 200 kHz; extract upsamples it to 500 kHz by linear interpolation, as
+  the D3D/signals corpus build did (owner, 2026-11-15), and logs the native rate as
+  `mirnov_khz`. A `mirnov_rate` status means a rate other than 500 or 200 kHz. Report it.
 - **`compare`.** The worst correlation is at least 0.999 and the offsets are `[0]`. This is the
-  fetched Mirnov data against the corpus on the same shots.
+  fetched Mirnov data against the corpus on the same shots. For 200 kHz shots this holds only
+  when both 500 kHz grids start in phase. The corpus build started its grid at the group's
+  earliest probe, ours at the reference probe's first sample, so most shots are a fraction of
+  a 2 us step apart, and `compare` reads 0.97-0.998 on identical data. In the 2026-11-15 pilot
+  the native 200 kHz samples, rebuilt from our file and interpolated at the corpus's times,
+  matched it at 0.99993 or better on all 14 probes of all four shots. That is the check to
+  repeat if `compare` fails on 200 kHz shots.
 - **masks log.** `GPU utilisation: mean N %` is at least 50, and every task reports
-  `0 errors`.
+  `0 errors`. Each mask process is CPU-bound (read, decimate, map onto frames) and uses the
+  GPU about 1 s in 12, so the job runs 12 processes on the GPU (`PARTS`; 4 gave 25 %). Judge
+  the number on a batch of at least about 60 shots; with fewer, the start-up dominates.
 - **`status`, labels line.** Statuses are mostly `ok`. `no TokEye mask` or `read error` can be
   retried with `redo`. If most shots read `no window: ...`, the Ip did not give a window.
 
@@ -156,9 +178,9 @@ rsync -a "$MODE_FDP_ROOT/publish/" /projects/EKOLEMEN/tokamaksi/diiid/dev/
 ```
 
 The publish job writes `mhd_n1`, `mhd_n2` and `mhd_n3` under
-`publish/<event>/omnimode_ermap_magrot_fdp_1ms/`, with `spans`, `shots`, `valid`, `grid_1ms` and
-`meta.json` (`mode_fdp_label.py publish --labeller redesign`). Its log prints each event's
-labelled-shot and span counts.
+`publish/<event>/omnimode_surrogate_ring_fdp_1ms/`, with `spans` (including `source = 'surrogate_ring'`),
+`shots`, `valid`, `grid_1ms` and `meta.json` (`mode_fdp_label.py publish --labeller surrogate-ring`).
+Its log prints each event's labelled-shot and span counts.
 
 Report to the owner:
 
@@ -173,7 +195,13 @@ It goes to `dev/`, never `release/`. Promotion is the owner's call.
 
 - **Unchecked.** The labels are proposed, not checked. No expert reference set scores this run.
   The `meta.json` source says so.
+- **200 kHz Mirnov.** FDP holds about 23 of 24 shots' Mirnov at 200 kHz (2026-11-15 survey).
+  They are linearly upsampled to 500 kHz, as omnimode's own corpus (D3D/signals) was, so they
+  carry nothing above 100 kHz. Each shot's native rate is in the extract log (`mirnov_khz`).
 - **No CAKE.** The er ladder's CAKE rungs are absent. Each track reads EFIT02ER, then EFIT02,
   then EFITRT2. The last two count at half p.
+- **No equilibrium.** A mode track with no EFIT02ER, EFIT02 or EFITRT2 slice within 30 ms gets
+  no m/n. Its time is not observable (bit 7, `not_observable_ms`), not absent. FDP has none of
+  the three trees for about half of the 185000-204999 shots (11 of 24 surveyed on 2026-11-15).
 - **Ip windows.** Windows come from the fetched Ip (`omnimode.modes.window`'s corpus fallback),
   not omnimode's catalog, so they can differ from omnimode's own runs on the same shots.

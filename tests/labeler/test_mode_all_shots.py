@@ -60,9 +60,22 @@ def test_a_probe_on_the_grid_comes_back_unchanged_and_a_gap_is_nan():
     assert np.isfinite(Y[2][(times >= -48.99) & (times <= -45.01)]).all()
 
 
+def test_a_200_khz_record_is_upsampled_linearly_onto_the_500_khz_grid():
+    t, y = _probe(-100.0, 2001, fs=200_000.0)  # 10 ms
+    times, Y, rows = F.assemble({15: (t, y), 0: (t, 2 * y)})
+    assert len(times) == 5001 and times[0] == -100.0
+    assert np.allclose(np.diff(times), 0.002)
+    np.testing.assert_allclose(Y[1], np.interp(times, t, y), rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(Y[1][::5], y[::2], rtol=1e-5, atol=1e-6)  # shared instants
+    np.testing.assert_allclose(Y[0], 2 * Y[1], rtol=1e-5, atol=1e-6)
+    assert F.reference_rate({15: (t, y)}) == (15, pytest.approx(200_000.0))
+
+
 def test_a_probe_at_another_rate_and_no_toroidal_probe_are_refused():
     with pytest.raises(F.RateError):
         F.assemble({15: _probe(0.0, 1000, fs=250_000.0)})
+    with pytest.raises(F.RateError):
+        F.assemble({15: _probe(0.0, 1000, fs=50_000.0)})
     with pytest.raises(ValueError, match="no toroidal"):
         F.assemble({0: _probe(0.0, 1000)})
 
@@ -197,6 +210,40 @@ def test_clean_frees_final_shots_and_keeps_retryable_ones(tmp_path, monkeypatch)
     assert M.retryable({"status": "read error: x"}) and not M.retryable(
         {"status": "ok"}
     )
+
+
+def test_clean_keeps_a_restaged_shot_whose_old_label_is_stale(tmp_path):
+    """A shot refused by extract got a no-window label; restaged, neither its new stage
+    folder nor (after extract) its new corpus file is freed before its labels job runs."""
+    import os
+
+    root = tmp_path / "root"
+    M._set_root(root)
+    store, logs = tmp_path / "store", root / "logs"
+    logs.mkdir(parents=True)
+    for s in (8, 9):
+        _label(store, s, status="no window: no Ip")
+        (root / "stage" / str(s) / "ptdata").mkdir(parents=True)
+    rows = {
+        "extract": [(8, "2026-11-16T01:00:00+00:00", "mirnov_rate"),
+                    (9, "2026-11-16T03:00:00+00:00", "no_view")],
+        "stage": [(8, "2026-11-16T02:00:00+00:00", "staged"),
+                  (9, "2026-11-16T02:00:00+00:00", "staged")],
+    }
+    for name, got in rows.items():
+        (logs / f"{name}.jsonl").write_text(
+            "".join(json.dumps({"t": t, "shot": s, "status": st}) + "\n" for s, t, st in got)
+        )
+    corpus = root / "corpus"
+    corpus.mkdir()
+    old = F.corpus_path(corpus, 10)
+    _label(store, 10, status="no window: no Ip")
+    old.write_bytes(b"x" * 1000)  # re-extracted after its label: newer than it
+    label = store / "10.json"
+    os.utime(label, (label.stat().st_atime, old.stat().st_mtime - 60))
+    got = M.clean(store)
+    assert sorted(p.name for p in (root / "stage").iterdir()) == ["8"]  # 9 was read since
+    assert old.exists() and got["waiting"] == 1 and not got.get("deleted")
 
 
 # ------------------------------------------------------------------ publish text

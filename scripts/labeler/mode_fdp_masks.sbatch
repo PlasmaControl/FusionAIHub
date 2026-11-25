@@ -17,7 +17,7 @@
 # "no TokEye mask" by the labels job (mode_all_shots.py redo retries it).
 # tokeye and torch come from `uv run --with` offline: warm the uv cache on the login node first
 # (docs/labeler/mode_fdp_allshots.md). The seal guard in tokeye_masks.py refuses a sealed shot.
-#   LIST=... [PARTS=4] sbatch scripts/labeler/mode_fdp_masks.sbatch
+#   LIST=... [PARTS=12] sbatch scripts/labeler/mode_fdp_masks.sbatch
 # GPU rule: the log ends with the mean GPU utilisation (nvidia-smi every 0.5 s); below 50 %
 # in the pilot, stop and report before the full run.
 set -uo pipefail
@@ -31,7 +31,7 @@ SMI_LOG="$LABELER_ROOT/runs/slurm/mode-fdp-masks_${SLURM_JOB_ID:-none}.nvsmi.csv
 nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits -lms 500 > "$SMI_LOG" &
 SMI=$!
 trap 'kill "$SMI" 2>/dev/null || true' EXIT
-PARTS="${PARTS:-4}"
+PARTS="${PARTS:-12}"  # 4 left the B200 at 31 % in the 2026-11-15 pilot (CPU-bound per shot)
 ARGS=(--shots-file "$LIST" --task-count "$PARTS")
 [ -f "$OMNIMODE_TOKEYE_WEIGHTS" ] && ARGS+=(--weights "$OMNIMODE_TOKEYE_WEIGHTS")
 PIDS=()

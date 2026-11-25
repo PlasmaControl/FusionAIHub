@@ -156,3 +156,38 @@ def test_too_many_subcategories_for_the_grid_byte_are_refused():
     kids = {f"mhd_n1.m{m}": f"{m}/1" for m in range(1, 9)}
     with pytest.raises(ValueError):
         fdp.kids_of("mhd_n1", kids)
+
+
+NO_EQ = {"status": "no equilibrium", "modelled": False}
+
+
+def test_a_mode_with_no_equilibrium_is_not_observable_not_absent(tmp_path):
+    from .modes_synth import SPEC
+
+    spec = [
+        *SPEC,
+        (10, 2, (800, 860), NO_EQ | {"why": "no equilibrium slice within 30 ms"}),
+        (11, 2, (420, 480), NO_EQ | {"why": "no equilibrium"}),  # under labelled 4/2
+    ]
+    labels = tmp_path / "labels"
+    write_shot(labels, make_shot(spec=spec))
+    ready, skipped, dropped = suggest.load(labels, [SHOT])
+    kids = suggest.subcategories(ready)
+    got = {
+        event: fdp.build(event, ready, kids, [SHOT], skipped, dropped, {})
+        for event in ("mhd_n1", "mhd_n2")
+    }
+    n2 = got["mhd_n2"]
+    a, _, data = n2["grid"][SHOT]
+    byte = np.frombuffer(data, np.uint8)
+    unseen = (byte >> fdp.NOT_OBSERVABLE_BIT) & 1
+    # track 10's frames padded 2 ms; nothing present there
+    assert unseen[798 - a : 862 - a].all() and not (byte[798 - a : 862 - a] & 0x7F).any()
+    assert unseen.sum() == 64 == n2["shots"].not_observable_ms.iloc[0]
+    # a labelled mode wins over a no-equilibrium track at the same time
+    assert byte[450 - a] & 1 and not unseen[450 - a]
+    # the n = 1 abstention at 800-860 stays absent: another n's equilibrium gap is not n = 1's
+    b1 = np.frombuffer(got["mhd_n1"]["grid"][SHOT][2], np.uint8)
+    assert not ((b1 >> fdp.NOT_OBSERVABLE_BIT) & 1).any() and b1[830 - a] == 0
+    # spans are unchanged by it
+    assert set(n2["spans"].t_start_ms) == {398, 598}

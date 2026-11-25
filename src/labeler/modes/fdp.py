@@ -15,7 +15,8 @@ are the label view of `labeler.modes.cells` (only labelled modes, harmonics drop
 - `valid.csv`: `shot, valid` for the listed shots, valid 1 when the shot is labeled.
 - `grid_1ms/<shot // 1000>/<shot>.bin`: one byte a ms of the window (`start_ms` to `end_ms` in
   `grid_1ms/index.csv`); bit 0 the parent present, bits 1-6 the subcategories in `meta.json`'s
-  `grid_bits` order, bit 7 not observable (the parent could not be assessed).
+  `grid_bits` order, bit 7 not observable (the parent could not be assessed: no Mirnov record
+  there, or a mode the labeller could not model for want of an equilibrium, `cells.NO_EQ_WHY`).
 
 Writing is explicit: `write` takes the folder; nothing here chooses a destination.
 """
@@ -50,6 +51,7 @@ SPAN_COLUMNS = [
     "mn",
     "confidence",
     "tier",
+    "source",
 ]
 STATUSES = {
     "labeled": "run; its window, spans and grid file are in the database",
@@ -78,7 +80,9 @@ def bits(event: str, kids: dict[str, str]) -> dict[str, int]:
     return out
 
 
-def shot_spans(event, kids, cells, shot, tier) -> list[dict]:
+def shot_spans(
+    event, kids, cells, shot, tier, source: str = "physics_efit"
+) -> list[dict]:
     """The shot's present spans for `event` and its subcategories, from `shot_cells(strict=True)`."""
     n = C.PARENTS[event]
     mine = kids_of(event, kids)
@@ -109,6 +113,7 @@ def shot_spans(event, kids, cells, shot, tier) -> list[dict]:
             "mn": mn,
             "confidence": conf,
             "tier": tier,
+            "source": source,
         }
         for a, b, sub, m, n, mn, conf in out
     ]
@@ -145,7 +150,11 @@ def build(event, ready, kids, listed, skipped, dropped, tiers) -> dict:
             shots.append(row)
             continue
         cells = C.shot_cells(got, kids, strict=True)
-        found = shot_spans(event, kids, cells, shot, tier["tier"])
+        span_source = str(
+            got.info.get("surrogate_source")
+            or ("surrogate_ring" if C.is_surrogate(got.info) else "physics_efit")
+        )
+        found = shot_spans(event, kids, cells, shot, tier["tier"], source=span_source)
         a, b, data = grid_bytes(event, kids, cells)
         grid[shot] = (a, b, data)
         parent = cells[event]
@@ -228,18 +237,20 @@ def meta_json(event, kids, built, *, run, source, rules, repo, note) -> dict:
                 "present spans: shot (int32), t_start_ms, t_end_ms (int32, half-open [start, end) "
                 "on the 1 ms grid), subcategory ('' = the parent's own span, else m<m>), m (null "
                 "on a parent row), n, mn (the m/n class, '' on a parent row), confidence (largest "
-                "P(resonant) the span holds), tier"
+                "probability the span holds), tier, source ('surrogate_ring' or 'physics_efit')"
             ),
             "shots.parquet": (
                 "one row per listed shot: status, window_start_ms, window_end_ms (the assessed "
-                "window, half-open), present_ms (the parent's), not_observable_ms, n_spans, "
-                "n_sub_spans, tracks_kept, harmonics_dropped, tree (the equilibrium), tier, "
+                "window, half-open), present_ms (the parent's), not_observable_ms (no Mirnov, "
+                "or a track of this n unlabelled for want of equilibrium or low surrogate confidence), "
+                "n_spans, n_sub_spans, tracks_kept, harmonics_dropped, tree (the equilibrium), tier, "
                 "reviewers, verified_on, notes"
             ),
             "valid.csv": "shot, valid: the listed shots, valid 1 when the shot is labeled",
             f"{GRID_DIR}/<shot // 1000>/<shot>.bin": (
                 "one byte a 1 ms frame of the window, bit 0 the parent present, bits 1-6 the "
-                "subcategories (grid_bits), bit 7 not observable"
+                "subcategories (grid_bits), bit 7 not observable (no Mirnov, or a track of this "
+                "n unlabelled for want of equilibrium or low surrogate confidence)"
             ),
             f"{GRID_DIR}/index.csv": "shot, start_ms, end_ms (end_ms - start_ms bytes), job",
         },
@@ -256,6 +267,12 @@ def meta_json(event, kids, built, *, run, source, rules, repo, note) -> dict:
                 k: int(v)
                 for k, v in spans[spans.subcategory != ""].mn.value_counts().items()
             },
+            "by_source": {
+                k: int(v)
+                for k, v in spans[spans.subcategory == ""].source.value_counts().items()
+            }
+            if "source" in spans
+            else {},
             "harmonic_tracks_dropped": int(labeled.harmonics_dropped.sum())
             if len(labeled)
             else 0,
@@ -281,7 +298,7 @@ subcategory spans {c["subcategory_spans"]}. Tiers: {meta["tiers"]}. Details and 
 
 ```python
 import numpy as np, pandas as pd
-spans = pd.read_parquet("spans.parquet")   # shot, t_start_ms, t_end_ms, subcategory, m, n, mn, confidence, tier
+spans = pd.read_parquet("spans.parquet")   # shot, t_start_ms, t_end_ms, subcategory, m, n, mn, confidence, tier, source
 shots = pd.read_parquet("shots.parquet").set_index("shot")
 def mode_1ms(shot, sub=""):
     \"\"\"(t_ms, 0/1) on the assessed window: `sub` '' the parent, else 'm2' etc.\"\"\"

@@ -11,14 +11,15 @@
 #SBATCH --error=/scratch/gpfs/EKOLEMEN/nc1514/FusionAIHub/.cache/labeler/runs/slurm/%x_%j.out
 
 # Staged FDP views -> omnimode's inputs (scripts/labeler/mode_all_shots.py extract), no network:
-# <root>/corpus/<shot>_processed.h5 (Mirnov + Ip) and <root>/omnimode/inputs/{efit02er,efit02,
-# efitrt2,rot}/<shot>.npz. The stage subcommand submits it per batch with LIST=<root>/batches/bNNNN.txt.
+# - MODE_FDP_MODE=surrogate: <root>/corpus/<shot>_processed.h5 (21 Mirnov ring+toroidal probes + Ip)
+# - MODE_FDP_MODE=redesign:  14 Mirnov probes + Ip + <root>/omnimode/inputs/{efit*,rot}/<shot>.npz
 #   LIST=... sbatch scripts/labeler/mode_fdp_extract.sbatch
 # --time is above 30 min on purpose: shorter jobs land in QOS test, 5 queued jobs per user.
 set -euo pipefail
 source "${REPO:-/scratch/gpfs/EKOLEMEN/nc1514/FusionAIHub}/scripts/labeler/mode_fdp_env.sh"
 unset BEARER_TOKEN
 cd "$REPO"
-"$REPO/.pixi/envs/fdp/bin/python" -u scripts/labeler/mode_all_shots.py --root "$MODE_FDP_ROOT" \
+"$REPO/.pixi/envs/fdp/bin/python" -u scripts/labeler/mode_all_shots.py \
+    --mode "$MODE_FDP_MODE" --root "$MODE_FDP_ROOT" \
     extract --list "$LIST" --workers "${WORKERS:-8}"
 echo "finished at $(date -Is)"

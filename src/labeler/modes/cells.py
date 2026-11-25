@@ -11,13 +11,20 @@ subcategories from the classes the labelled modes carry instead of the five v5 f
   subcategory is present over its labelled tracks and uncertain over the abstentions whose
   90% credible set holds its class.
 - the label view (`strict` true): only labelled modes. `mhd_n<K>` is present over the
-  labelled tracks of that n alone, and a subcategory only over its own labelled tracks.
+  labelled tracks of that n alone, and a subcategory only over its own labelled tracks. A
+  track of that n the labeller kept but could not model for want of an equilibrium (`why` in
+  `NO_EQ_WHY`: no tree, or no slice within 30 ms) makes its time not observable, for the
+  parent and so its subcategories, where no labelled mode is present (owner 2026-11-15): a
+  mode is there whose m/n could not be read, so the time is not mode-free. Other unlabelled
+  tracks (abstentions, not resonant) stay absent.
 
 The crash table and the q = 1 gate of v5 (`rows.shot_cells(crash=, no_q1=)`) are FusionAIHub
 inputs, not omnimode's, and are not applied: a sawtooth shows only as its labelled 1/1 tracks.
 """
 
 from __future__ import annotations
+
+import numpy as np
 
 from labeler.mhd import pipeline, rows
 
@@ -30,6 +37,65 @@ PRESENT, UNCERTAIN, ABSENT, UNSEEN = (
     rows.ABSENT,
     rows.UNSEEN,
 )
+
+#: The `why` of a track the labeller keeps with no equilibrium: omnimode's
+#: `modes.pipeline.NO_EQ_WHY` (no tree at all, or no slice within 30 ms of the track).
+NO_EQ_WHY = ("no equilibrium", "no equilibrium slice within 30 ms")
+#: The `why` of a surrogate-scored track whose top calibrated probability fell below `p_conf`.
+LOW_CONF_WHY = ("low confidence",)
+
+
+def is_surrogate(info: dict) -> bool:
+    """True when `info` was produced by the equilibrium-free surrogate labeller."""
+    return bool(info.get("surrogate_mode"))
+
+
+def no_equilibrium(got: pipeline.Shot, n: int) -> list[tuple[float, float]]:
+    """`(start, stop)` ms of the tracks of `n` that went unmodelled for want of an equilibrium
+    (or, for surrogate shots, fell below `p_conf` with `why` in `LOW_CONF_WHY`), fixed-frequency
+    lines left out, each frame padded as a present span is and merged across `rows.MERGE_MS`;
+    no minimum length, so every such frame is covered."""
+    T = got.tracks
+    if not len(T) or "why" not in T:
+        return []
+    reasons = (*NO_EQ_WHY, *LOW_CONF_WHY) if is_surrogate(got.info) else NO_EQ_WHY
+    line = T["line"].astype("boolean").fillna(False).astype(bool) if "line" in T else False
+    sel = (T.n.astype(int).abs() == n) & T.why.astype(str).isin(reasons) & ~line
+    ids = set(T.family_id[sel])
+    if not ids:
+        return []
+    fr = got.frames[got.frames.family_id.isin(ids)]
+    return [(a, b) for a, b, _ in rows.spans(fr.t_ms.values, np.zeros(len(fr)), min_ms=0)]
+
+
+def _surrogate_child_cells(
+    got: pipeline.Shot, parent: rows.Cells, name: str
+) -> rows.Cells:
+    """Child m/n cells for an equilibrium-free surrogate shot (no EFIT tree/slice gate)."""
+    n = int(name.split("/")[1])
+    c = rows.Cells(got.info["window"])
+    c.state[:] = np.where(parent.state == UNSEEN, UNSEEN, ABSENT)
+    inside = parent.state == PRESENT
+    T = got.tracks
+    if inside.any() and len(T):
+        same_n = (T.n.astype(int).abs() == n).values
+        col = f"p_{name}"
+        if col in T.columns and "set90" in T.columns:
+            unsure = (
+                same_n
+                & T.status.isin(pipeline.UNSURE).values
+                & T.set90.astype(str)
+                .str.split("|")
+                .apply(lambda s: name in s)
+                .values
+            )
+            for a, b, x in rows._track_spans(got, unsure, col):
+                c.paint(a, b, UNCERTAIN, x, where=inside)
+        res = same_n & (T.status == "m/n").values & (T.label == name).values
+        conf_col = "p" if ("p" in T.columns and T["p"].notna().any()) else "p_res"
+        for a, b, x in rows._track_spans(got, res, conf_col):
+            c.paint(a, b, PRESENT, x, where=inside)
+    return c
 
 
 def children(names) -> dict[str, str]:
@@ -51,11 +117,18 @@ def shot_cells(
     `got` is a shot read by `tracks.read_shot` and passed through `tracks.apply_rules` (the
     caller owns that step so it can count what was dropped). `strict`: the label view, see
     the module docstring."""
+    blind = got
     if strict:
         got = T.labelled(got)
     out = {event: rows.parent_cells(got, n) for event, n in PARENTS.items()}
+    if strict:
+        for event, n in PARENTS.items():
+            c = out[event]
+            for a, b in no_equilibrium(blind, n):
+                c.paint(a, b, UNSEEN, where=c.state == ABSENT)
+    child_fn = _surrogate_child_cells if is_surrogate(got.info) else rows.child_cells
     for event, name in kids.items():
-        out[event] = rows.child_cells(got, out[parent_of(event)], name)
+        out[event] = child_fn(got, out[parent_of(event)], name)
     return out
 
 

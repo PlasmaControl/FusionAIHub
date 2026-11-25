@@ -71,11 +71,16 @@ Status: PROPOSED, NOT CHECKED. The rows are model output with the labeller's own
 They are to be superseded by the labeller redesign, which also adds the "n>3" and "n=0" classes
 that this version does not have.
 
-The labeller redesign (omnimode `labeller-redesign`, variant `ermap-magrot`, TokEye front end)
-labels every shot from 185000 to 204999 on StellarAI, apart from omnimode's sealed lists:
-[mode_fdp_allshots.md](mode_fdp_allshots.md). `scripts/labeler/mode_all_shots.py` fetches the
-inputs over FDP (`labeler.modes.fetch`) and runs omnimode's own commands. `publish --labeller
-redesign` then writes `dev/mhd_n<K>/omnimode_ermap_magrot_fdp_1ms/`.
+The equilibrium-free **Ring Transformer surrogate** (default `--mode surrogate`, 1.67M Causal
+RoPE-SwiGLU 5-fold × 3-seed ensemble, TokEye 1.0 front end, 21 Mirnov ring+toroidal probes + Ip,
+zero EFIT/CER/ECE/CO2) labels every shot from 151100 onward on StellarAI, apart from omnimode's
+sealed lists: [mode_fdp_allshots.md](mode_fdp_allshots.md). `scripts/labeler/mode_all_shots.py`
+fetches Mirnov + Ip over FDP (`labeler.modes.fetch`), runs TokEye masks + `omnimode batch`
+track-finding, and scores every candidate `|n| = 1-3` track (`labeler.modes.surrogate`,
+`p_conf = 0.55`; tracks below `p_conf` paint bit 7 `not_observable`). `publish --labeller
+surrogate-ring` then writes `dev/mhd_n<K>/omnimode_surrogate_ring_fdp_1ms/` with `source =
+'surrogate_ring'` in `spans.parquet`. Legacy `--mode redesign` (`ermap-magrot`) writes
+`dev/mhd_n<K>/omnimode_ermap_magrot_fdp_1ms/`.
 
 - Source: omnimode port-v6. The equilibrium is the shot's own tree in omnimode's info record,
   EFIT02ER first, else EFIT02 or EFIT01.
@@ -104,7 +109,9 @@ that n, labelled or not, and a subcategory is present over its labelled tracks a
 the abstentions whose 90% credible set holds its class. The `publish` databases show only the
 labelled modes: a parent span is some labelled n = K mode, a subcategory span is a labelled m/K
 mode, and the grid byte has the parent in bit 0, the subcategories in bits 1 to 6 (`grid_bits` in
-`meta.json`) and not observable in bit 7. A listed shot with no labels, no window or a failed run
+`meta.json`) and not observable in bit 7: no Mirnov record there, or a track of that n the
+labeller kept but could not model for want of an equilibrium (no tree, or no slice within
+30 ms), where no labelled mode is present. A listed shot with no labels, no window or a failed run
 stays listed in `shots.parquet` with its `status`.
 
 The tokamaksi proposal run (2026-11-08) used a 489-shot list (the 460-shot MHD roster, the gold

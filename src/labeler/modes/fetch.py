@@ -8,7 +8,11 @@ its formats, so its `batch` command runs on the shot unchanged:
   filled, the rest NaN as a dead channel) and `ip` (1 row, amperes), written by
   `labeler.events.raw.write_group` (xdata float32 seconds, ydata float32, one-row chunks).
   Mirnov is placed on one 500 kHz grid (`assemble`): omnimode refuses a record at any other
-  rate. The whole finite record is kept, as TokEye's masks need it.
+  rate. FDP holds most shots' Mirnov at 200 kHz (the D digitizer keeps 2,031,616 samples: 500 kHz
+  over ~4 s or 200 kHz over ~10 s); such a record is upsampled onto the grid by linear
+  interpolation, as the D3D/signals corpus build (`scripts/data_preparation/prepare_data.py`)
+  did for omnimode's own corpus (owner, 2026-11-15). It holds nothing above 100 kHz. The whole
+  finite record is kept, as TokEye's masks need it.
 * ``<inputs>/<tree>/<shot>.npz`` for `EQ_TREES` (the "er" ladder's EFIT rungs), in the format
   of ``dev/mhd/corpus/fetch_eq.py`` (`eq_record`); the ECE setup is NaN (the ermap-magrot
   variant reads no ECE).
@@ -34,10 +38,39 @@ from labeler.events.raw import MIRNOV_POINTS, MIRNOV_WIDTH, write_group
 #: (omnimode `modes.tracks.TOR`, `modes.labelmodel.PAIRS`).
 ROWS = (0, 1, 2, 3, 8, 9, 10, 11, 15, 16, 18, 20, 21, 22)
 POINTS = {row: MIRNOV_POINTS[row] for row in ROWS}
+#: The 21 corpus `mirnov` rows the Ring Transformer surrogate reads: all 16 phi=322 deg
+#: poloidal ring probes (rows 0-15) plus the 5 other toroidal midplane probes.
+RING_ROWS = (
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    18,
+    20,
+    21,
+    22,
+)
+RING_POINTS = {row: MIRNOV_POINTS[row] for row in RING_ROWS}
 #: The toroidal probes, the reference first: the grid follows the first one present.
 TOROIDAL = (15, 16, 18, 20, 21, 22)
 FS_HZ = 500_000.0
-#: A reference record whose rate is off 500 kHz by more than this is refused (`RateError`).
+#: Native reference rates upsampled onto the `FS_HZ` grid by linear interpolation.
+UPSAMPLED_HZ = (200_000.0,)
+#: A reference record off `FS_HZ` and every `UPSAMPLED_HZ` by more than this fraction is
+#: refused (`RateError`).
 RATE_TOL = 0.01
 #: A step longer than this many median steps splits a record into segments (no interpolation
 #: across it: the grid is NaN there).
@@ -62,7 +95,7 @@ A_NODES = ("atime", "qmin", "q95")
 
 
 class RateError(ValueError):
-    """The reference probe is not sampled at 500 kHz."""
+    """The reference probe is sampled neither at 500 kHz nor at a rate of `UPSAMPLED_HZ`."""
 
 
 def corpus_path(corpus, shot: int) -> Path:
@@ -100,26 +133,33 @@ def place(t_ms, y, grid0_ms: float, n: int, fs_hz: float = FS_HZ) -> np.ndarray:
     return out
 
 
-def assemble(
-    records: dict, fs_hz: float = FS_HZ
-) -> tuple[np.ndarray, np.ndarray, list[int]]:
-    """`(times_ms, Y, rows)`: the fetched Mirnov records `{row: (t_ms, y)}` on one grid.
-
-    The grid runs at `fs_hz` from the first to the last sample of the reference probe (the
-    first of `TOROIDAL` present); every row is `place`d on it. `Y` is float32
-    (len(rows), T), `rows` sorted. ValueError without a toroidal probe; `RateError` when the
-    reference's median step is off `fs_hz` by more than `RATE_TOL`."""
+def reference_rate(records: dict) -> tuple[int, float]:
+    """`(row, Hz)`: the reference probe (the first of `TOROIDAL` present) and its median rate.
+    ValueError without a toroidal probe or with fewer than two samples."""
     ref = next((row for row in TOROIDAL if row in records), None)
     if ref is None:
         raise ValueError("no toroidal Mirnov probe")
     t_ref = np.asarray(records[ref][0], dtype=np.float64)
     if t_ref.size < 2:
         raise ValueError(f"reference probe {POINTS[ref]} holds {t_ref.size} samples")
-    rate = 1000.0 / float(np.median(np.diff(t_ref)))
-    if abs(rate - fs_hz) > RATE_TOL * fs_hz:
-        raise RateError(
-            f"reference probe {POINTS[ref]} at {rate:.0f} Hz, not {fs_hz:.0f}"
-        )
+    return ref, 1000.0 / float(np.median(np.diff(t_ref)))
+
+
+def assemble(
+    records: dict, fs_hz: float = FS_HZ
+) -> tuple[np.ndarray, np.ndarray, list[int]]:
+    """`(times_ms, Y, rows)`: the fetched Mirnov records `{row: (t_ms, y)}` on one grid.
+
+    The grid runs at `fs_hz` from the first to the last sample of the reference probe (the
+    first of `TOROIDAL` present); every row is `place`d on it (a 200 kHz record is so
+    upsampled). `Y` is float32 (len(rows), T), `rows` sorted. ValueError without a toroidal
+    probe; `RateError` when the reference's median rate is off `fs_hz` and every
+    `UPSAMPLED_HZ` by more than `RATE_TOL`."""
+    ref, rate = reference_rate(records)
+    t_ref = np.asarray(records[ref][0], dtype=np.float64)
+    if not any(abs(rate - r) <= RATE_TOL * r for r in (fs_hz, *UPSAMPLED_HZ)):
+        known = " or ".join(f"{r / 1e3:.0f} kHz" for r in (fs_hz, *UPSAMPLED_HZ))
+        raise RateError(f"reference probe {POINTS[ref]} at {rate:.0f} Hz, not {known}")
     dt = 1000.0 / fs_hz
     n = round((t_ref[-1] - t_ref[0]) / dt) + 1
     times = t_ref[0] + np.arange(n) * dt
