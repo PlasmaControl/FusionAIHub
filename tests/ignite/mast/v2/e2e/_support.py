@@ -17,7 +17,7 @@ from typing import Any
 REPO_ROOT: Path = Path(__file__).resolve().parents[5]
 BASE_COMMIT: str = "95ce1a65382c432742e2da56ac89f7c7543f1510"
 EXPECTED_BRANCH: str = "nvidia-v2-25ms"
-ALLOWED_BRANCHES: tuple[str, ...] = ("nvidia-v2-25ms", "nvidia")
+ALLOWED_BRANCHES: tuple[str, ...] = ("nvidia-v2-25ms", "nvidia", "nathan_dev")
 
 V2_STORAGE_ROOT: Path = Path("/models/intermediate/mast/v2_25ms")
 STAGE2R_ROOT: Path = Path("/models/intermediate/mast/stage2r")
