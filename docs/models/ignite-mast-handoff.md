@@ -1,5 +1,12 @@
 # IGNITE on MAST: handoff (2026-11-27)
 
+> **Superseded by IGNITE on MAST v2 (25 ms, 2026-11-30):** See
+> [IGNITE on MAST v2 (25 ms) report](ignite-mast-v2-25ms.md) for the full 25 ms
+> pipeline (v4 Mirnov `SpectroCodec`, FastTS Arm B 50 kHz codecs, 54-channel
+> Actuators v2, Stage B1/B2/B3 dynamics, TokaMark fine-tuning, and the
+> `nc1/IGNITE-MAST-v2` Hugging Face release). This page is preserved as the
+> historical record of the `stage2r` (5 ms / 50 ms) runs.
+
 This page hands over the IGNITE-on-MAST work on node13 (branch `nvidia`). It says
 what was tried, what worked, what didn't, where everything lives and what to do
 next. Detailed results, with the measurements behind them, are in the other

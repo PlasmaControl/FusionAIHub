@@ -98,6 +98,7 @@ nav:
       - models/ignite-mast-stage1.md
       - models/ignite-mast-spectrogram-quality.md
       - models/ignite-mast-handoff.md
+      - models/ignite-mast-v2-25ms.md
   - Shot Design:
       - shot-design/overview.md
       - shot-design/cli.md
