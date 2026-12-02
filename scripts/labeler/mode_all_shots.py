@@ -8,10 +8,10 @@ rotation; no ECE, no CO2. This script fetches those inputs over FDP, in omnimode
 reimplemented. Runbook: ``docs/labeler/mode_fdp_allshots.md``.
 
 The shot list (``shots``) is the AE/ELM candidates (``ae_fdp_1ms/candidates.csv``) from
-151100 on (all 14 probes in FDP from about 151420; 151100-151350 have no Mirnov) minus
-omnimode's sealed lists (``protocol/heldout_v1.txt``, ``heldout_v2.txt``,
-``quarantine_v2.txt``, and ``seal.held_out()``/``pools.quarantined()``), filtered inside
-the omnimode venv. Only counts are printed; no sealed shot is ever in a list, a log or a file here.
+151100 on (all 14 probes in FDP from about 151420; 151100-151350 have no Mirnov). omnimode's
+sealed lists are for omnimode's own paper and do not bind these labels (owner, 2026-12-01):
+every omnimode call here and in the jobs runs with ``OMNIMODE_SEAL_OFF=1``, which turns its
+held-out and quarantine refusals off.
 
 Subcommands, each resumable:
 
@@ -95,7 +95,6 @@ REFERENCE = Path("/scratch/gpfs/EKOLEMEN/D3D/signals")
 #: data limit. Before ~151000 FDP holds 4 of the 6 toroidal probes.
 FIRST, LAST = 151100, None
 VARIANT = "ermap-magrot"
-SEALED_FILES = ("heldout_v1.txt", "heldout_v2.txt", "quarantine_v2.txt")
 WEIGHTS_NAME = "big_tf_unet_251210.pt"
 RUN = RUN_SURROGATE if MODE == "surrogate" else RUN_REDESIGN
 JOBS = {
@@ -109,21 +108,6 @@ FINAL_STAGE = {"no_view", "no_mirnov", "no_ip"}
 RETRY_EXTRACT = {"no_staged_file", "extract_error", "mirnov_rate"}
 #: A labelled shot whose info record says this is retried by ``redo`` and keeps its corpus file.
 RETRY_LABEL = ("no TokEye mask", "TokEye peaks failed", "read error")
-SEAL_PY = r"""
-import sys
-from pathlib import Path
-from omnimode.protocol import pools, seal
-src, dst, names = sys.argv[1], Path(sys.argv[2]), sys.argv[3:]
-listed = [int(x) for x in Path(src).read_text().split()]
-sealed = set(seal.held_out()) | set(pools.quarantined())
-for name in names:
-    sealed |= set(seal.read_shots(seal.protocol_dir() / name))
-keep = [s for s in listed if s not in sealed]
-tmp = dst.with_name(dst.name + ".tmp")
-tmp.write_text("".join(f"{s}\n" for s in keep))
-tmp.replace(dst)
-print(len(listed), len(keep))
-"""
 STORE_PY = f"""
 from omnimode.config import Paths
 from omnimode.frontend import config as FC
@@ -155,10 +139,12 @@ _set_root(ROOT)
 def omnimode_env() -> dict[str, str]:
     """omnimode's paths for this root; ``mode_fdp_env.sh`` sets the same for the jobs. The
     catalog, raw-cache and feature roots point at empty folders, so every window comes from
-    the fetched Ip and nothing is read from another run."""
+    the fetched Ip and nothing is read from another run. ``OMNIMODE_SEAL_OFF``: omnimode's
+    seal does not bind these labels (owner, 2026-12-01)."""
     data = ROOT / "omnimode"
     none = data / "none"
     return {
+        "OMNIMODE_SEAL_OFF": "1",
         "OMNIMODE_DATA": str(data),
         "OMNIMODE_CORPUS": str(ROOT / "corpus"),
         "OMNIMODE_RAW_CACHE": str(none / "raw_cache"),
@@ -266,19 +252,9 @@ def cmd_shots(args) -> None:
             if FIRST <= s and (LAST is None or s <= LAST)
         }
     )
-    ROOT.mkdir(parents=True, exist_ok=True)
-    src = ROOT / ".candidates_in_range.txt"
-    write_shots(src, cands)
-    try:
-        out = run_omnimode(
-            ["-c", SEAL_PY, str(src), str(ROOT / "shots.txt"), *SEALED_FILES]
-        )
-    finally:
-        src.unlink(missing_ok=True)
-    n_in, n_out = map(int, out.split()[-2:])
+    write_shots(ROOT / "shots.txt", cands)
     print(
-        f"{n_in} candidate shots in {FIRST}-{LAST or 'latest'}; {n_out} listed after omnimode's sealed "
-        f"lists -> {ROOT / 'shots.txt'}"
+        f"{len(cands)} candidate shots in {FIRST}-{LAST or 'latest'} listed -> {ROOT / 'shots.txt'}"
     )
 
 

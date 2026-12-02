@@ -25,13 +25,15 @@ the all-shot mode labels".
 
 ## Rules
 
-- **Sealed shots.** omnimode's held-out and quarantined lists (`protocol/heldout_v1.txt`,
-  `heldout_v2.txt`, `quarantine_v2.txt`) are sealed. `shots` drops them inside the omnimode venv,
-  and every command prints only counts. Never print, list or quote a shot from those files.
-  Never open a seal access (`omnimode seal-access`); that is the owner's call. `omnimode batch`
-  and `tokeye_masks.py` refuse a list that holds a sealed shot. `mode_fdp_env.sh` unsets
-  `OMNIMODE_ACCESS`, `OMNIMODE_UNSEALED` and `OMNIMODE_PROTOCOL` in every job.
-- **Never push omnimode**, and never edit its checkout. It is a clone used read-only.
+- **omnimode's seal does not apply here.** Its held-out and quarantined lists are for
+  omnimode's own paper, not for these labels (owner, 2026-12-01). `omnimode_env()` and
+  `mode_fdp_env.sh` set `OMNIMODE_SEAL_OFF=1`, a switch in omnimode's `protocol/seal.py` that
+  empties `seal.held_out()` and `pools.quarantined()`. So `shots` keeps every candidate, and
+  `omnimode batch` and `tokeye_masks.py` refuse nothing. This root therefore holds labels for
+  omnimode's sealed shots, and omnimode's own evaluations must never read it.
+  `mode_fdp_env.sh` still unsets `OMNIMODE_ACCESS`, `OMNIMODE_UNSEALED` and `OMNIMODE_PROTOCOL`.
+- **Never push omnimode.** Its checkout is used as it is. The `OMNIMODE_SEAL_OFF` switch is
+  omnimode commit b15af51 on `labeller-redesign`, local only (2026-12-01).
 - **Never resubmit part of a labels array.** The slices change with the task count. Resubmit a
   whole list (`submit --list ... --start masks`); finished shots are cache hits.
 - **Login node** only for `stage` (fdp downloads), `shots`, `pilot`, `status`, `clean`, `redo`,
@@ -82,12 +84,12 @@ pixi run --frozen -e fdp python scripts/labeler/mode_all_shots.py shots
 ```
 
 The source is the AE/ELM candidates (`$LABELER_ROOT/ae_fdp_1ms/candidates.csv`: every shot
-with a pulse longer than 0.1 s and |Ip| above 100 kA) from 151100 on, minus the sealed
-lists. Until 2026-11-16 the list was 185000-204999, omnimode's `FRESH_RANGE` (where its sealed
+with a pulse longer than 0.1 s and |Ip| above 100 kA) from 151100 on. Until 2026-12-01 it
+also dropped omnimode's sealed lists. Until 2026-11-16 the list was 185000-204999, omnimode's `FRESH_RANGE` (where its sealed
 lists can lie), which is not a data limit. A 2026-11-16 index check found all 14 probes, Ip and
 at least EFITRT2 from about 151420 to 207000. Before about 151000 FDP holds 4 of the 6 toroidal
 probes, and 151100-151350 have no Mirnov. Older shots are 200 kHz; from about 205000 they are
-500 kHz over 10 s. The newest candidates (208000 on) have no data in FDP yet. The command prints two counts and writes `$MODE_FDP_ROOT/shots.txt`.
+500 kHz over 10 s. The newest candidates (208000 on) have no data in FDP yet. The command prints the count and writes `$MODE_FDP_ROOT/shots.txt`.
 
 ## 2. Pilot
 

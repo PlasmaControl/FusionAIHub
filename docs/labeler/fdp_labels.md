@@ -73,8 +73,8 @@ that this version does not have.
 
 The equilibrium-free **Ring Transformer surrogate** (default `--mode surrogate`, 1.67M Causal
 RoPE-SwiGLU 5-fold × 3-seed ensemble, TokEye 1.0 front end, 21 Mirnov ring+toroidal probes + Ip,
-zero EFIT/CER/ECE/CO2) labels every shot from 151100 onward on StellarAI, apart from omnimode's
-sealed lists: [mode_fdp_allshots.md](mode_fdp_allshots.md). `scripts/labeler/mode_all_shots.py`
+zero EFIT/CER/ECE/CO2) labels every shot from 151100 onward on StellarAI, omnimode's sealed
+lists included since 2026-12-01: [mode_fdp_allshots.md](mode_fdp_allshots.md). `scripts/labeler/mode_all_shots.py`
 fetches Mirnov + Ip over FDP (`labeler.modes.fetch`), runs TokEye masks + `omnimode batch`
 track-finding, and scores every candidate `|n| = 1-3` track (`labeler.modes.surrogate`,
 `p_conf = 0.55`; tracks below `p_conf` paint bit 7 `not_observable`). `publish --labeller

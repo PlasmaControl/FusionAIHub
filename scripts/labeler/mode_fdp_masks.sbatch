@@ -16,7 +16,7 @@
 # Existing masks are skipped; a shot that fails is written to <masks>/_errors/ and labelled
 # "no TokEye mask" by the labels job (mode_all_shots.py redo retries it).
 # tokeye and torch come from `uv run --with` offline: warm the uv cache on the login node first
-# (docs/labeler/mode_fdp_allshots.md). The seal guard in tokeye_masks.py refuses a sealed shot.
+# (docs/labeler/mode_fdp_allshots.md). tokeye_masks.py's seal guard is off (OMNIMODE_SEAL_OFF=1).
 #   LIST=... [PARTS=12] sbatch scripts/labeler/mode_fdp_masks.sbatch
 # GPU rule: the log ends with the mean GPU utilisation (nvidia-smi every 0.5 s); below 50 %
 # in the pilot, stop and report before the full run.
