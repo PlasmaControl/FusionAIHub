@@ -445,6 +445,33 @@ def _resample_time_series(data, time, target_frequency):
     return new_time, resampled_data
 
 
+def _limit_source_rate(time_ms, data, max_rate):
+    """Decimate a signal digitised faster than ``max_rate`` Hz to ``max_rate``.
+
+    Anti-aliased polyphase decimation (``scipy.signal.resample_poly``), so a
+    signal recorded at a higher rate looks as if the slower digitiser had
+    recorded it; the group's usual interpolation onto ``sampling_rate`` follows.
+    Mirnov probes are recorded at 500 kHz from shot ~205000 on but at 200 kHz in
+    most earlier shots, which the codec was trained on. Signals with NaNs or at
+    or below ``max_rate`` are returned unchanged.
+    """
+    from fractions import Fraction
+
+    from scipy.signal import resample_poly
+
+    if len(time_ms) < 3 or np.isnan(data).any():
+        return time_ms, data
+    rate = 1e3 / np.median(np.diff(time_ms))  # time is in ms
+    if rate <= max_rate * 1.05:
+        return time_ms, data
+    ratio = Fraction(max_rate / rate).limit_denominator(1000)
+    out = resample_poly(np.asarray(data, dtype=np.float64), ratio.numerator,
+                        ratio.denominator)
+    new_time = time_ms[0] + np.arange(len(out)) * (1e3 / max_rate)
+    print(f"    decimated {rate / 1e3:.0f} kHz -> {max_rate / 1e3:.0f} kHz")
+    return new_time, out
+
+
 def resample_signal_groups(loaded_data: dict[str, dict]) -> dict[str, dict]:
     """
     Resample all signal groups to their target sampling frequencies.
@@ -469,6 +496,7 @@ def resample_signal_groups(loaded_data: dict[str, dict]) -> dict[str, dict]:
         time = group_data['time']
         target_freq = group_data['config']['sampling_rate']
         num_channels = group_data['config']['num_channels']
+        max_source_rate = group_data['config'].get('max_source_rate')
 
         # Skip if no valid data
         if isinstance(data, np.ndarray) and data.size == 0:
@@ -583,6 +611,9 @@ def resample_signal_groups(loaded_data: dict[str, dict]) -> dict[str, dict]:
 
             # --- 1D Case ---
             if signal_data.ndim == 1:
+                if max_source_rate:
+                    signal_time, signal_data = _limit_source_rate(
+                        signal_time, signal_data, max_source_rate)
                 valid_mask = ~np.isnan(signal_data)
                 if np.sum(valid_mask) >= 2:
                     f = interp1d(signal_time[valid_mask], signal_data[valid_mask],

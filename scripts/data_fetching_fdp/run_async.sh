@@ -13,9 +13,13 @@ PER_DIRECTION="${PER_DIRECTION:-4}"
 # on its task) or the login node's NFS mount (~60 MB/s in all).
 ARCHIVE_MODE="${ARCHIVE_MODE:-globus}"
 ARCHIVE_WORKERS="${ARCHIVE_WORKERS:-12}"
+# Optional third lane that retries the shots that failed in the two campaigns (plan with
+# per-shot token_dirs); empty to run without it.
+BACKFILL="${BACKFILL-scratch/fdp_backfill_failed_20261123}"
 exec pixi run --frozen -e stellarai python \
     scripts/data_fetching_fdp/async_pipeline.py \
     --ascending scratch/fdp_bulk_205000_20261028 \
     --descending scratch/fdp_bulk_below190000_20261028 \
+    ${BACKFILL:+--backfill "$BACKFILL"} \
     --control scratch/fdp_async_control --per-direction "$PER_DIRECTION" \
     --archive-workers "$ARCHIVE_WORKERS" --archive-mode "$ARCHIVE_MODE"

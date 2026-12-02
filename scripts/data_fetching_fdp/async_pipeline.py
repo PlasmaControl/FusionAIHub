@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shared ascending/descending workers, asynchronous archives, and disk budgets."""
+"""Campaign lanes (ascending, descending, backfill), async archives, disk budgets."""
 from __future__ import annotations
 
 import argparse
@@ -382,6 +382,20 @@ def publish_act_global(work, shot, models_dir, unchecked=()):
     return target
 
 
+def token_dir_of(plan, shot):
+    """Token directory of one shot.
+
+    The plan's ``token_dir``, unless its ``token_dirs`` names one: a backfill plan
+    retries shots of both campaigns, each into its own directory.
+    """
+    return Path(plan.get('token_dirs', {}).get(str(shot), plan['token_dir']))
+
+
+def token_dirs(plan):
+    """Every token directory a plan writes to."""
+    return {Path(d) for d in (plan['token_dir'], *plan.get('token_dirs', {}).values())}
+
+
 def compute_shot(direction, shot, campaign, plan, notifications):
     """Produce tokens independently of the archive queue; keep raw until copied."""
     work = campaign / 'work' / str(shot)
@@ -434,10 +448,11 @@ def compute_shot(direction, shot, campaign, plan, notifications):
         processed = work / 'processed' / f'{shot}_processed.h5'
         if bulk.pilot.digest(processed) != report['processed_sha256']:
             raise ValueError('Processed H5 checksum changed; keeping it')
-        target = bulk.publish_tokens(work, Path(plan['token_dir']), report, plan)
+        token_dir = token_dir_of(plan, shot)
+        target = bulk.publish_tokens(work, token_dir, report, plan)
         if bulk.pilot.digest(target) != report['code_sha256']:
             raise ValueError('Published tokens changed; keeping processed H5')
-        act = publish_act_global(work, shot, Path(plan['token_dir']).parent)
+        act = publish_act_global(work, shot, token_dir.parent)
         report['act_global_path'] = str(act)
         processed.unlink()
         report.update(status='tokens_ready', token_path=str(target),
@@ -529,15 +544,22 @@ def recent_outcomes(campaign, records):
                  maxlen=RECENT_WINDOW)
 
 
-def failing(outcomes):
-    """True when a run of failures should stop the campaign."""
-    return sum(outcomes) >= RECENT_FAILURES
+def failing(outcomes, plan=None):
+    """True when a run of failures should stop the campaign.
+
+    A plan's ``recent_failures`` overrides RECENT_FAILURES; ``null`` never stops
+    (the backfill lane retries shots that are expected to fail).
+    """
+    limit = (plan or {}).get('recent_failures', RECENT_FAILURES)
+    return limit is not None and sum(outcomes) >= limit
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--ascending', type=Path, required=True)
     parser.add_argument('--descending', type=Path, required=True)
+    parser.add_argument('--backfill', type=Path,
+                        help='optional third lane: a campaign retrying failed shots')
     parser.add_argument('--control', type=Path, required=True)
     parser.add_argument('--per-direction', type=int, default=8)
     parser.add_argument('--archive-workers', type=int, default=4)
@@ -559,6 +581,8 @@ def main():
     ))
     roots = dict(ascending=args.ascending.resolve(),
                  descending=args.descending.resolve())
+    if args.backfill:
+        roots['backfill'] = args.backfill.resolve()
     plans, locks = {}, []
     for direction, campaign in roots.items():
         lock = (campaign / '.driver.lock').open('a')
@@ -566,7 +590,8 @@ def main():
         locks.append(lock)
         plans[direction] = json.loads((campaign / 'plan.json').read_text())
         (campaign / 'reports').mkdir(exist_ok=True)
-        Path(plans[direction]['token_dir']).mkdir(parents=True, exist_ok=True)
+        for token_dir in token_dirs(plans[direction]):
+            token_dir.mkdir(parents=True, exist_ok=True)
     stop = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
@@ -595,7 +620,7 @@ def main():
     compute, transfers, archive_seen, archive_errors = {}, {}, set(), {}
     busy = {d: 0 for d in roots}
     task_status, next_scan = {}, 0.0
-    with ThreadPoolExecutor(max_workers=2*args.per_direction) as workers, \
+    with ThreadPoolExecutor(max_workers=len(roots)*args.per_direction) as workers, \
             ThreadPoolExecutor(max_workers=args.archive_workers) as archivers:
         while (any(pending.values()) or compute or transfers or archive_pending
                or not notifications.empty()):
@@ -696,7 +721,7 @@ def main():
                 admitted = False
                 for direction in roots:
                     if (pending[direction] and busy[direction] < args.per_direction
-                            and not failing(recent[direction])):
+                            and not failing(recent[direction], plans[direction])):
                         shot = pending[direction][0]
                         if not budget.admit((direction, shot)):
                             continue
@@ -712,7 +737,8 @@ def main():
                 recs = records[direction].values()
                 progress = dict(
                     status=('draining' if stop.is_set() else
-                            'failure_limit' if failing(recent[direction]) else
+                            'failure_limit' if failing(recent[direction],
+                                                       plans[direction]) else
                             'waiting_for_archive_recovery' if len(archive_errors) >= 3 else
                             'waiting_for_quota' if disk['quota_error'] else
                             'waiting_for_token' if not token_ok else
@@ -752,7 +778,7 @@ def main():
                     break
                 if not any(pending.values()):
                     break
-                if all(not pending[d] or failing(recent[d]) for d in roots):
+                if all(not pending[d] or failing(recent[d], plans[d]) for d in roots):
                     break
             stop.wait(2) if not stop.is_set() else time.sleep(2)
 

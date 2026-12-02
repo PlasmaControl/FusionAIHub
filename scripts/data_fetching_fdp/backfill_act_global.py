@@ -52,8 +52,14 @@ ACT_GROUPS = ('ech_power', 'pinj', 'beam_voltage', 'tinj', 'gas_flow', 'gas_raw'
 IP_POINTNAMES = (('IP', 1.0), ('IPTIPP', 1.0), ('IPSIP', 1e6))  # name, to amperes
 CO2_PTDATA = ('DENR0UF', 'DENV1UF', 'DENV2UF', 'DENV3UF')
 FDP_ENV = Path('/scratch/gpfs/EKOLEMEN/ps9551/fdp-demo/.pixi/envs/default')
-CO2_CODEC = Path('/scratch/gpfs/EKOLEMEN/ps9551/ignite/models/ignite_codecs_v4/co2/'
-                 'codec_best.pt')
+CODEC_TMPL = ('/scratch/gpfs/EKOLEMEN/ps9551/ignite/models/ignite_codecs_v4/{m}/'
+              'codec_best.pt')
+# Window shape of a modality's codec input, for the not-recorded code (reencode_groups).
+ZERO_WINDOW = {'mse': (72, 5), 'filterscopes': (8, 5)}
+# How far (s) a group's last window may reach past its last sample and still count as
+# a missing tail (reencode_groups); 0.1 s covers a window's length past its start
+# (fast-TS reserves its shift span too). CO2's frame count follows CO2 alone.
+TAIL_MARGIN_S = {'co2': 0.0}
 
 
 def find_raw(shot, raw_dirs=()):
@@ -253,48 +259,274 @@ def ip_end(raw, shot):
     return float(end), peak
 
 
-def reencode_co2(shot, models_dir, scratch):
-    """Preprocess CO2 from ``scratch/<shot>/raw`` and re-encode it (CPU node)."""
+def run_on_cpu_node(argv, job_name, cpus, mem, time_limit, timeout=None, retries=60):
+    """Run this script with ``argv`` on a CPU node (``srun``) and return the result.
+
+    Waits out the per-user QOS submit limit, which the FDP campaign's own CPU jobs
+    share, for up to ``retries`` minutes.
+    """
+    cmd = ['srun', '--account=kolemen', '--partition=cpu', '--nodes=1', '--ntasks=1',
+           f'--cpus-per-task={cpus}', f'--mem={mem}', f'--time={time_limit}',
+           f'--job-name={job_name}', sys.executable, __file__, *argv]
+    for _ in range(retries):
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        if 'QOSMaxSubmitJobPerUserLimit' not in result.stderr:
+            break
+        time.sleep(60)
+    return result
+
+
+def save_entry(token, entry):
+    """Replace a token entry atomically."""
+    import torch
+
+    tmp = token.with_suffix(f'.pt.tmp.{os.getpid()}')
+    torch.save(entry, tmp)
+    tmp.replace(token)
+
+
+def reencode_groups(shot, models_dir, work, groups, tmpl=CODEC_TMPL, extra=(),
+                    dry_run=False, backup=True):
+    """Preprocess ``groups`` from ``work/raw`` and re-encode them (CPU node).
+
+    The dataset's frame count follows the latest-ending group in the processed file
+    (``data_loader._compute_duration``), so a group may stop before the entry's last
+    frame. Windows that run past its last sample hold no full window in either
+    encoding (the loader re-draws them from a nearby valid chunk), so such a missing
+    tail repeats the last frame; any other length mismatch fails rather than
+    truncating every modality (which would also break act_global).
+
+    Parameters
+    ----------
+    shot : str
+        Shot number.
+    models_dir : Path
+        Token cache root (``frame_codes/<shot>.pt``).
+    work : Path
+        Shot work dir holding ``raw/<shot>.h5``.
+    groups : list of str
+        Modalities to re-encode.
+    tmpl : str, default=CODEC_TMPL
+        Codec checkpoint path, ``{m}`` = modality.
+    extra : sequence of str, default=()
+        Groups preprocessed with ``groups`` but not encoded. The processed time base
+        depends on the set of signals: MSE matches the cache only when preprocessed
+        with all seven slow-TS groups.
+    dry_run : bool, default=False
+        Report changes, write nothing.
+    backup : bool, default=True
+        Keep the previous codes once in ``<models_dir>/reencode_backup/<m>/<shot>.pt``.
+
+    Returns
+    -------
+    changed : dict of str to float
+        Fraction of tokens that changed, per group.
+    """
     import h5py
     import torch
 
     import extend_frame_cache
     from tokamak_foundation_model.ignite import train_dynamics as td
 
-    work = scratch / shot
     shutil.rmtree(work / 'processed', ignore_errors=True)
     (work / 'processed').mkdir(parents=True)
-    preprocess(shot, work, ('co2',))
+    preprocess(shot, work, [*groups, *extra])
     processed = work / 'processed' / f'{shot}_processed.h5'
     tokens = models_dir / 'frame_codes'
     token = tokens / f'{shot}.pt'
     entry = torch.load(token, map_location='cpu', weights_only=False)
     t0 = float(json.loads((tokens / '_codec_manifest.json').read_text())['t0_start'])
-    codec, cfg = td._load_codec('spectro', CO2_CODEC)
     n = int(entry['n_frames'])
-    codes = extend_frame_cache.encode_shot(codec, cfg, 'co2', 'spectro', shot,
-                                           str(work / 'processed'), t0, n)
-    # The dataset's frame count follows the latest-ending group in the processed
-    # file (data_loader._compute_duration), which here is CO2 alone, so it stops
-    # at the last 50 ms window that fits inside CO2's data. Windows that run past
-    # CO2's last sample hold no full CO2 window in either encoding (the loader
-    # re-draws them from a nearby valid chunk), so such a missing tail repeats the
-    # last frame. Anything else fails rather than truncating every modality
-    # (which would also break act_global).
-    if codes is not None and codes.shape[0] < n:
-        with h5py.File(processed, 'r') as f:
-            co2_end = float(f['co2/xdata'][-1])
-        if t0 + (codes.shape[0] + 1) * 0.05 > co2_end:
-            codes = torch.cat([codes, codes[-1:].expand(n - codes.shape[0], -1)])
-    if codes is None or codes.shape[0] != n:
-        raise RuntimeError(f'CO2 gives {None if codes is None else codes.shape[0]} '
-                           f'frames, the entry has {n}')
-    entry['codes']['co2'] = codes
-    tmp = token.with_suffix(f'.pt.tmp.{os.getpid()}')
-    torch.save(entry, tmp)
-    tmp.replace(token)
+    changed = {}
+    for m in groups:
+        codec, cfg, family = td.load_frozen_codecs([m], tmpl=tmpl)[m]
+        codes = extend_frame_cache.encode_shot(codec, cfg, m, family, shot,
+                                               str(work / 'processed'), t0, n)
+        if codes is not None and codes.shape[0] < n:
+            with h5py.File(processed, 'r') as f:
+                end = float(f[f'{m}/xdata'][-1])
+            margin = TAIL_MARGIN_S.get(m, 0.1)
+            if t0 + (codes.shape[0] + 1) * 0.05 + margin > end:
+                codes = torch.cat([codes, codes[-1:].expand(n - codes.shape[0], -1)])
+        old = entry['codes'][m]
+        if codes is None and bool((old == old[:1]).all()) and m in ZERO_WINDOW:
+            # Not recorded in this shot: the cache holds the codec's code of an
+            # all-zero window (checked for mse and filterscopes with the v4 codecs),
+            # so take this codec's code of the same window.
+            zero = torch.zeros(1, *ZERO_WINDOW[m])
+            codes = td.encode_flat(codec, zero).to(torch.int32).expand(n, -1).clone()
+        if codes is None or codes.shape != old.shape:
+            shape = None if codes is None else tuple(codes.shape)
+            raise RuntimeError(f'{m} gives {shape}, the entry has {tuple(old.shape)}')
+        changed[m] = round(float((codes != old).float().mean()), 4)
+        if backup and not dry_run:
+            path = models_dir / 'reencode_backup' / m / f'{shot}.pt'
+            if not path.exists():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                torch.save(old.clone(), path)
+        entry['codes'][m] = codes.to(old.dtype)
+    if not dry_run:
+        save_entry(token, entry)
     shutil.rmtree(work / 'processed')
+    return changed
+
+
+def reencode_co2(shot, models_dir, scratch):
+    """Re-encode CO2 from ``scratch/<shot>/raw`` (CPU node); True if it is live."""
+    import torch
+
+    reencode_groups(shot, models_dir, scratch / shot, ['co2'], backup=False)
+    codes = torch.load(models_dir / 'frame_codes' / f'{shot}.pt', map_location='cpu',
+                       weights_only=False)['codes']['co2']
     return bool((codes != codes[:1]).any())
+
+
+def source_rate(raw, shot, group):
+    """Highest sampling rate (Hz) among a group's channels in the raw file."""
+    import h5py
+    import numpy as np
+    from omegaconf import OmegaConf
+
+    g = OmegaConf.to_container(OmegaConf.load(
+        REPO / 'src/tokamak_foundation_model/data/config/modalities/modalities.yaml'
+    ), resolve=True)['signals'][group]
+    best = 0.0
+    with h5py.File(raw, 'r') as f:
+        trees = f[shot]
+        tree = g['tree'] if g['tree'] in trees else g['tree'].lower()
+        for key in g['input_key']:
+            if tree in trees and key in trees[tree] and 'dim0' in trees[tree][key]:
+                t = np.asarray(trees[tree][key]['dim0'][:2001], dtype=np.float64)
+                if len(t) > 2:
+                    best = max(best, 1e3 / float(np.median(np.diff(t))))  # ms
+    return best
+
+
+def _reencode_one(job):
+    import torch
+
+    torch.set_num_threads(2)  # one process per shot shares the node
+    shot, models_dir, work, groups, tmpl, extra, dry_run = job
+    return reencode_groups(shot, Path(models_dir), Path(work), groups, tmpl, extra,
+                           dry_run)
+
+
+def _error(exc):
+    return f'{type(exc).__name__}: {exc}'
+
+
+def reencode_batch(args):
+    """CPU node: re-encode every shot of ``--shots`` found under ``--scratch``.
+
+    Prints one ``RESULT {json}`` line per shot for the driver.
+    """
+    jobs = [(s, str(args.models_dirs[0]), str(args.scratch / s), args.reencode,
+             args.codec_tmpl, args.preprocess_with, args.dry_run)
+            for s in args.shots if (args.scratch / s / 'raw' / f'{s}.h5').exists()]
+    with ProcessPoolExecutor(args.workers) as pool:
+        futures = {pool.submit(_reencode_one, job): job[0] for job in jobs}
+        for future in as_completed(futures):
+            record = {'shot': futures[future]}
+            try:
+                record['changed'] = future.result()
+            except Exception as exc:  # keep going; the driver logs each failure
+                record['error'] = _error(exc)
+            print('RESULT ' + json.dumps(record), flush=True)
+
+
+def finished_shots(log_path):
+    """Shots whose last record in a ``reencode_*.jsonl`` log is not an error."""
+    last = {}
+    if log_path.exists():
+        for line in log_path.read_text().splitlines():
+            record = json.loads(line)
+            last[record['shot']] = record
+    return {shot for shot, record in last.items() if 'error' not in record}
+
+
+def drive_reencode(args):
+    """Login-node driver for ``--reencode``: extract raw signals, encode on CPU nodes.
+
+    Shots go in batches of ``--batch``; the next batch is extracted while the current
+    one is encoded. With ``--faster-than``, a shot is re-encoded only if one of the
+    groups' channels is sampled faster than that (Hz). Every outcome is appended to
+    ``<models_dir>/reencode_<groups>.jsonl``; a rerun skips the shots whose last
+    record there is not an error, so it retries the failures.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    groups, extra = args.reencode, args.preprocess_with
+    tag = '_'.join(groups) + ('_dryrun' if args.dry_run else '')
+    failed = 0
+    for models_dir in args.models_dirs:
+        log_path = models_dir / f'reencode_{tag}.jsonl'
+        done = finished_shots(log_path)
+        stems = [pt.stem for pt in sorted(models_dir.glob('frame_codes/[0-9]*.pt'))]
+        shots = [s for s in stems
+                 if (args.shots is None or s in args.shots) and s not in done]
+        print(f'{models_dir.name}: {len(shots)} shots to check', flush=True)
+        scratch = args.scratch / models_dir.name
+
+        def extract(shot):
+            """Extract a shot's raw signals; a record if it is skipped or fails."""
+            try:
+                raw = find_raw(shot, args.raw_dir)
+                if args.faster_than:
+                    rate = max(source_rate(raw, shot, g) for g in groups)
+                    if rate <= args.faster_than * 1.05:
+                        return {'shot': shot, 'skipped': f'{rate / 1e3:.0f} kHz'}
+                work = scratch / shot
+                shutil.rmtree(work, ignore_errors=True)
+                (work / 'raw').mkdir(parents=True)
+                extract_raw(shot, raw, None, work / 'raw' / f'{shot}.h5',
+                            [*groups, *extra])
+                return None
+            except Exception as exc:
+                return {'shot': shot, 'error': _error(exc)}
+
+        def extract_batch(batch):
+            with ThreadPoolExecutor(args.workers) as pool:
+                return [r for r in pool.map(extract, batch) if r is not None]
+
+        batches = [shots[i:i + args.batch] for i in range(0, len(shots), args.batch)]
+        with ThreadPoolExecutor(1) as ahead, log_path.open('a') as log:
+            pending = ahead.submit(extract_batch, batches[0]) if batches else None
+            for k, batch in enumerate(batches):
+                early = pending.result()
+                if k + 1 < len(batches):
+                    pending = ahead.submit(extract_batch, batches[k + 1])
+                for record in early:
+                    log.write(json.dumps(record) + '\n')
+                todo = [s for s in batch if s not in {r['shot'] for r in early}]
+                results = {}
+                if todo:
+                    argv = [str(models_dir), '--reencode', ','.join(groups),
+                            '--reencode-batch', '--workers', str(args.cpus // 2),
+                            '--scratch', str(scratch), '--codec-tmpl', args.codec_tmpl,
+                            *(['--dry-run'] if args.dry_run else []),
+                            *(['--preprocess-with', ','.join(extra)] if extra else []),
+                            '--shots', *todo]
+                    out = run_on_cpu_node(argv, f'reenc-{groups[0]}', args.cpus, '300G',
+                                          '4:00:00', retries=120)
+                    for line in out.stdout.splitlines():
+                        if line.startswith('RESULT '):
+                            record = json.loads(line[len('RESULT '):])
+                            results[record['shot']] = record
+                n_failed = 0
+                for s in todo:
+                    record = results.get(
+                        s, {'shot': s, 'error': 'no result (batch job failed)'})
+                    n_failed += 'error' in record
+                    log.write(json.dumps(record) + '\n')
+                    shutil.rmtree(scratch / s, ignore_errors=True)
+                log.flush()
+                failed += n_failed + sum('error' in r for r in early)
+                n_skip = sum('skipped' in r for r in early)
+                print(f'{time.strftime("%T")} batch {k + 1}/{len(batches)}: '
+                      f'{len(todo)} encoded, {n_skip} skipped, {n_failed} failed',
+                      flush=True)
+    print(f'done, {failed} failed', flush=True)
+    return failed
 
 
 def drive_co2_tend(args):
@@ -338,19 +570,9 @@ def drive_co2_tend(args):
             try:
                 extract_raw(shot, raw, fetched, work / 'raw' / f'{shot}.h5')
                 shutil.rmtree(fetched.parent)
-                cmd = ['srun', '--account=kolemen', '--partition=cpu', '--nodes=1',
-                       '--ntasks=1', '--cpus-per-task=8', '--mem=64G', '--time=1:00:00',
-                       f'--job-name=co2-{shot}', sys.executable, __file__,
-                       '--co2-tend-one', shot, '--scratch', str(args.scratch),
-                       str(models_dir)]
-                # The FDP campaign's own CPU jobs share the per-user QOS limit.
-                for _ in range(60):
-                    result = subprocess.run(cmd, stdout=subprocess.PIPE,
-                                            stderr=subprocess.PIPE, timeout=7200, text=True)
-                    if 'QOSMaxSubmitJobPerUserLimit' not in result.stderr:
-                        break
-                    time.sleep(60)
-                result.check_returncode()
+                run_on_cpu_node(['--co2-tend-one', shot, '--scratch', str(args.scratch),
+                                 str(models_dir)], f'co2-{shot}', 8, '64G', '1:00:00',
+                                timeout=7200).check_returncode()
             finally:
                 shutil.rmtree(fetched.parent, ignore_errors=True)
                 shutil.rmtree(work, ignore_errors=True)
@@ -426,7 +648,35 @@ def main():
     p.add_argument('--fallback', type=Path, default=None,
                    help='With --merge: also write tend_ip_fallback.json, taking this '
                         "table's end time for shots without a plasma-current end.")
+    p.add_argument('--reencode', default=None, metavar='GROUP[,GROUP]',
+                   help='Re-encode these modalities from the archived raw H5 (login '
+                        'node driver; see drive_reencode).')
+    p.add_argument('--faster-than', type=float, default=None, metavar='HZ',
+                   help='With --reencode: only shots with a channel sampled faster.')
+    p.add_argument('--batch', type=int, default=64,
+                   help='With --reencode: shots per CPU-node job.')
+    p.add_argument('--cpus', type=int, default=32,
+                   help='With --reencode: CPUs per CPU-node job.')
+    p.add_argument('--dry-run', action='store_true',
+                   help='With --reencode: report changed tokens, write nothing.')
+    p.add_argument('--codec-tmpl', default=CODEC_TMPL,
+                   help='With --reencode: codec checkpoint path, {m} = modality.')
+    p.add_argument('--preprocess-with', default=None, metavar='GROUP[,GROUP]',
+                   help='With --reencode: also extract and preprocess these groups '
+                        '(not encoded), e.g. all slow-TS groups for mse.')
+    p.add_argument('--reencode-batch', action='store_true',
+                   help='Internal: the CPU-node part of --reencode.')
     args = p.parse_args()
+    args.reencode = args.reencode.split(',') if args.reencode else None
+    args.preprocess_with = (args.preprocess_with.split(',') if args.preprocess_with
+                            else [])
+    if args.reencode and args.reencode_batch:
+        reencode_batch(args)
+        return
+    if args.reencode:
+        if drive_reencode(args):
+            sys.exit(1)
+        return
     if args.merge:
         merge_tend(args.models_dirs, args.fallback)
         return

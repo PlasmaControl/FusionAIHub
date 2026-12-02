@@ -1184,6 +1184,9 @@ signals:
     source: default
     stft: true
     sampling_rate: 500000
+    # Probes digitised faster (500 kHz from ~205000 on) are first decimated to the
+    # 200 kHz of the training shots, so their spectrograms match the codec's data.
+    max_source_rate: 200000
     num_channels: 29
 
   langmuir:
