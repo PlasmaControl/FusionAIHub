@@ -74,8 +74,9 @@ CODEC_TMPL = ("/scratch/gpfs/EKOLEMEN/ps9551/ignite/models/ignite_codecs_v4/"
 
 # ------------------------------------------------------------------ reduce
 def _recorded(codes, k0):
-    """True when a modality's measured codes change after the initial state."""
-    c = np.asarray(codes)[k0:]
+    """True when a modality's measured codes change within the initial state (frames
+    before k0; no later frame decides what is scored)."""
+    c = np.asarray(codes)[:k0]
     return not (c == c[:1]).all()
 
 
@@ -153,7 +154,7 @@ def reduce(a):
             if not _recorded(z0[f"gt__{n}"], K0):
                 continue
             gt = np.nanmean(conv[n](dec(n, f"gt__{n}", z0)), -1) * scale
-            chans = ev.core_channels(gt, K0, N_CORE)
+            chans = ev.core_channels(gt[:K0], 0, N_CORE)  # strongest in the initial state
             core = lambda x: np.abs(np.nanmean(x[:, chans], 1))  # noqa: E731
             out[f"{shot}__{n}__gt"] = core(gt)
             out[f"{shot}__{n}__pred"] = np.stack([
@@ -164,6 +165,7 @@ def reduce(a):
                 continue
             cfg_sp = codecs[sp][1]
             g = np.asarray(dec(sp, f"gt__{sp}", z0))
+            # The strongest channel over the discharge, as in the figures.
             ch = ev._best_channel(g, reduce_axes=(2, 3))
             out[f"{shot}__{sp}__gt"] = _band_power_db(g, cfg_sp, ch, band)
             out[f"{shot}__{sp}__pred"] = np.stack([
@@ -171,7 +173,7 @@ def reduce(a):
         if _recorded(z0["gt__filterscopes"], K0):
             g = fs_phys(dec("filterscopes", "gt__filterscopes", z0)).mean(-1)  # (F, C)
             with np.errstate(all="ignore"):
-                var = np.nanvar(g[K0:live], axis=0)
+                var = np.nanvar(g[K0:live], axis=0)  # most active over the prediction
             if not np.isfinite(var).any():
                 g = None
         if _recorded(z0["gt__filterscopes"], K0) and g is not None:
@@ -183,8 +185,9 @@ def reduce(a):
         if _recorded(z0[f"gt__{CAMERA}"], K0):
             g = np.asarray(dec(CAMERA, f"gt__{CAMERA}", z0))       # (F, view, sub, H, W)
             # The recorded view: the one whose measured image has structure (as in the
-            # paper figures' extraction); frames averaged over their sub-frames.
-            vm = np.nanmean(g[K0:live], axis=(0, 2))
+            # paper figures' extraction), judged on the initial state; frames averaged
+            # over their sub-frames.
+            vm = np.nanmean(g[:K0], axis=(0, 2))
             view = int(np.argmax([np.nanstd(v[10:-10, 10:-10]) for v in vm]))
             frames = np.nanmean(g[:, view], axis=1)
             crop = mf.crop_of(frames, K0)
@@ -224,6 +227,8 @@ def frame_points(d, shot, key):
     g = gt[k0:live]
     t = mf.FRAME * np.arange(live - k0)
     ok = np.isfinite(g) & np.isfinite(m)
+    if key in SPECTROS:
+        ok &= g > -99  # no measurement (raw at the floor), as in rescore_summary
     return [(float(a), float(b), float(c), float(e), float(f))
             for a, b, c, e, f in zip(g[ok], m[ok], lo[ok], hi[ok], t[ok])]
 

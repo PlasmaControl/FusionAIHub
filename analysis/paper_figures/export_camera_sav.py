@@ -39,6 +39,7 @@ Usage (CPU node): ``python analysis/paper_figures/export_camera_sav.py --out DIR
 """
 import argparse
 import csv
+import os
 import sys
 from pathlib import Path
 
@@ -54,10 +55,16 @@ from tokamak_foundation_model.ignite import eval_dynamics as ev  # noqa: E402
 from tokamak_foundation_model.ignite import train_dynamics as td  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
-RUN = Path("/scratch/gpfs/EKOLEMEN/ps9551/ignite/models/ignite_prod_v4/runs/soup_maskfree")
-TMPL = "/scratch/gpfs/EKOLEMEN/ps9551/ignite/models/ignite_codecs_v4/{m}/codec_best.pt"
-ENS = Path("/scratch/gpfs/EKOLEMEN/ps9551/ignite/demo_figures_live_unroll/ens8_soup_maskfree")
-WORK = Path("/scratch/gpfs/EKOLEMEN/ps9551/ignite/paper_figures/data8_maskfree")
+# PAPER_FIG_RUN / PAPER_FIG_STEP / PAPER_FIG_ENS / PAPER_FIG_DATA: another model's figure
+# set (as in make_figures.py); the defaults are the paper's maskfree soup.
+IGNITE = Path("/scratch/gpfs/EKOLEMEN/ps9551/ignite")
+RUN = Path(os.environ.get("PAPER_FIG_RUN",
+                          IGNITE / "models/ignite_prod_v4/runs/soup_maskfree"))
+STEP = int(os.environ.get("PAPER_FIG_STEP", 30000))
+TMPL = str(IGNITE / "models/ignite_codecs_v4/{m}/codec_best.pt")
+ENS = Path(os.environ.get("PAPER_FIG_ENS",
+                          IGNITE / "demo_figures_live_unroll/ens8_soup_maskfree"))
+WORK = Path(os.environ.get("PAPER_FIG_DATA", IGNITE / "paper_figures/data8_maskfree"))
 # Processed tangtv groups rebuilt from the raw tree (claude_scratch/camera_sav/
 # rebuild_tangtv.py; bitwise equal to the processed files where those exist).
 PROCESSED = "/scratch/gpfs/EKOLEMEN/ps9551/ignite/camera_sav/processed_tangtv"
@@ -76,11 +83,18 @@ CASES = [
     ("fig3_detachment", ENS / "demo_201085_cm_data.npz", "201085", "real", "real",
      "2.5,4.0,5.5", "mean"),
 ] + [("fig4_gas_paths", ENS / "demo_201081_cm_data.npz", "201081", f"donor_{s}", f"donor{s}",
-      "2.5,4.0,5.5", "mean") for s in (201079, 201083, 201084)]
+      "2.5,4.0,5.5", "mean") for s in (201079, 201083, 201084)] + [
+    # Gas plan designed from a text prompt (shot designer), same model and seeds.
+    ("fig4_gas_paths", REPO / "claude_scratch/detach_designer/designed_201081_data.npz",
+     "201081", "designed", "designed", "2.5,4.0,5.5", "mean"),
+]
+# Archives outside RUN, by case.
+ARCHIVE_DIRS = {"designed": IGNITE / "models/designer_runs/agent_201081_detach_maskfree/soup"}
 
 
 def archive(shot, case, seed):
-    d = RUN / f"_demo_{shot}_{case}_s30000_g3_seed{seed}"
+    d = (ARCHIVE_DIRS[case] / f"seed{seed}" if case in ARCHIVE_DIRS
+         else RUN / f"_demo_{shot}_{case}_s{STEP}_g3_seed{seed}")
     return np.load(next(d.glob(f"codes_{shot}_step*.npz")), allow_pickle=True)
 
 
@@ -126,13 +140,20 @@ def write(path, vid, times):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--out", required=True)
-    out = Path(ap.parse_args().out)
+    ap.add_argument("--cases", default="",
+                    help="only these data keys (comma-separated, e.g. designed); their "
+                         "rows replace the same files' rows in an existing manifest")
+    args = ap.parse_args()
+    out = Path(args.out)
+    only = [c for c in args.cases.split(",") if c]
     torch.set_num_threads(16)
     codec, cfg, fam = td.load_frozen_codecs([CAM], repo=REPO, tmpl=TMPL)[CAM]
     codec.eval()
     dev = torch.device("cpu")
     shots, rows, done_gt = {}, [], set()
     for fig, data, shot, key, case, shown, kind in CASES:
+        if only and key not in only:
+            continue
         d = np.load(data, allow_pickle=True)
         k0 = int(d["k0"])
         if shot not in shots:
@@ -164,7 +185,7 @@ def main():
         sl = slice(k0, 100)
         mu, sd, times = s.mu[sl, view], s.sd[sl, view], s.times[sl]
         cam = CAM_NAME[view]
-        if (shot, fig) not in done_gt:
+        if (shot, fig) not in done_gt and not only:
             done_gt.add((shot, fig))
             gpath = out / fig / f"emission_structure_{cam}_{shot}_measured_codec.sav"
             write(gpath, counts(gt_fig[sl], mu, sd), times)
@@ -181,6 +202,10 @@ def main():
                          figure_max_abs_err=f"{err_pred:.4f}", token_agreement=f"{agree:.4f}"))
         print(f"{ppath.relative_to(out)}: view {view}, figure arrays reproduced to "
               f"{err_gt:.4f} / {err_pred:.4f}, measured codes re-encoded {agree:.3f}", flush=True)
+    if only and (out / "manifest.csv").exists():
+        new = {r["file"] for r in rows}
+        with open(out / "manifest.csv", newline="") as f:
+            rows = [r for r in csv.DictReader(f) if r["file"] not in new] + rows
     with open(out / "manifest.csv", "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0]))
         w.writeheader()

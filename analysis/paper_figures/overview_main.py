@@ -33,8 +33,8 @@ Data (no rollouts are run here):
 * ``one_204011_cpu_data.npz``: every modality of one rollout (seed 3) of the
   replay and the changed plan (``claude_scratch/efit/extract_one.sh``,
   decode only); the profile traces.
-* ``rank_204011.npz``: Mirnov spectrograms of one rollout (the medoid
-  seed).
+* ``rank_204011.npz``: Mirnov spectrograms of one rollout (the seed the
+  rank file stored, see ``rank_spectro.py --member``).
 * ``fs_204011_data.npz``: filterscope envelopes and camera frames of
   every seed (``demo_controllability_fig.py extract --filterscopes
   --camera_member``).
@@ -115,11 +115,12 @@ TORQUE = "torque (N m)"
 POWER = "NBI (MW)"
 PROFILE = "cer_rot"
 DENSITY = "ts_core_density"   # second profile row, chord from PROFILE_CHORDS
-PROFILE_CHORDS = mf.CHORDS["204011_torque"]
-SPECTRO = "mhr"
-# MHR B4: its broadband bursts are the ELMs (they fade under the changed plan, as the
-# D-alpha spikes do), and the coherent mode slows with the rotation. claude_scratch/elm_spectro/
-SPECTRO_CH = 1
+PROFILE_CHORDS = "204011_torque"  # mf.CHORDS key; chords by mf.causal_chords
+SPECTRO = "mirnov"
+# Mirnov MPI6NA322D: clear coherent modes on a quiet background in measurement and
+# replay; under the changed plan the low-frequency mode slows with the rotation.
+# Candidates compared in claude_scratch/overview_mag/ (MHR B4 was used before).
+SPECTRO_CH = 7
 CAMERA = mf.CAM
 CAMERA_T = 5.0             # time of the camera frames (s)
 CAMERA_SIGMA_PX = 1.5
@@ -151,7 +152,7 @@ GROUPS = {
     "camera": ("tangtv_lower", "tangtv_upper"),
 }
 ZOOM_FRAME = 28            # rollout frame enlarged in the timescale
-ZOOM_X0 = 0.4              # left edge of the enlarged frame (axes)
+ZOOM_X0 = 0.5              # left edge of the enlarged frame (axes)
 DENSE_N = 1000             # above this, samples are drawn as a fill
 
 # Panel A schematic: actuator inputs (left) and diagnostic outputs (right)
@@ -298,7 +299,8 @@ def load_data():
             raise FileNotFoundError(path)
     # smooth=1: one value per 50 ms frame, the model's own resolution; no
     # moving average over time.
-    ctx, args = mf.context(DATA_RAMPS, channels=PROFILE_CHORDS, smooth=1)
+    chords = mf.best_chords(DATA_RAMPS, PROFILE_CHORDS)
+    ctx, args = mf.context(DATA_RAMPS, channels=chords, smooth=1)
     if abs(ctx["t_switch"] - T_CHANGE) > 1e-9:
         raise ValueError(f"plan change at {ctx['t_switch']} s in the data")
     fs = np.load(mf.measured(DATA_FS), allow_pickle=True)
@@ -306,8 +308,12 @@ def load_data():
     if not best:
         raise FileNotFoundError(f"rank_{SHOT} has no {SPECTRO} ranking")
     ch = SPECTRO_CH if SPECTRO_CH is not None else best[0][1]
-    scores = mf.rank(str(SHOT))[0]["scores"][SPECTRO]
-    member = next(x for x in scores if x["ch"] == ch)[f"medoid:{REPLAY_RUN}"]
+    ranked = mf.rank(str(SHOT))[0]
+    scores = ranked["scores"][SPECTRO]
+    # The seed the rank file stored: the first (fixed in advance) unless it was run
+    # with --member medoid.
+    member = (0 if ranked.get("member", "medoid") == "first"
+              else next(x for x in scores if x["ch"] == ch)[f"medoid:{REPLAY_RUN}"])
     if int(fs["camera_member"]) != member:
         raise ValueError("camera frames are not of the spectrogram rollout")
     # The single-rollout file must hold that same rollout.

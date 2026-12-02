@@ -36,6 +36,15 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 
+# PAPER_FT_DECODERS=<dir>[:<tag>]: decode slow-TS codes with the fine-tuned decoders and
+# context head (paper_figures/ft_decoders.py); PAPER_FT_SPEC: spectrogram/filterscope
+# decoders (same module). Unset, nothing changes.
+if os.environ.get("PAPER_FT_DECODERS") or os.environ.get("PAPER_FT_SPEC"):
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "paper_figures"))
+    import ft_decoders  # noqa: E402,F401
+
 FRAME_S, T0 = 0.05, 1.0
 SCENARIOS = {
     "nbi_off": ("scale:pinj=0@{f}+beam_voltage=0@{f}+tinj=0@{f}", "NBI off"),
@@ -176,6 +185,8 @@ def extract(a):
     for shot in donors:
         setattr(a, f"donor_{shot}", donors[shot])
         runs.append(f"donor_{shot}")
+    if a.designed:
+        runs.append("designed")
     for key in runs:
         out[f"dir__{key}"] = str(getattr(a, key))
     spec_ch = {}
@@ -218,15 +229,15 @@ def extract(a):
                 out[f"filterscopes_pred__{key}"] = runs_fs.mean(axis=0)
                 continue
             if name in CAMERAS:
-                gt_codes = codes[f"gt__{name}"][K0:F]
+                gt_codes = codes[f"gt__{name}"][:K0]
                 if (gt_codes == gt_codes[:1]).all():
-                    continue  # constant code over the window: camera not recorded
+                    continue  # constant over the initial state: camera not recorded
                 # The camera has two views and some shots record only one: show the view
                 # whose measured image has structure (the other decodes to a flat field).
                 # Judge it inside a 10 px margin: a dead view can decode to a flat field
                 # with a dark edge band (204011 lower, raw channel 0), which wins on the
-                # whole image.
-                gt_mean = np.nanmean(np.asarray(decoded["gt"])[K0:F], axis=(0, 2))
+                # whole image. Judged on the initial state only (no later frame).
+                gt_mean = np.nanmean(np.asarray(decoded["gt"])[:K0], axis=(0, 2))
                 view = int(np.argmax([np.nanstd(v[10:-10, 10:-10]) for v in gt_mean]))
                 for which, x in decoded.items():
                     if which == "gt" and f"camera_gt__{name}" in out:
@@ -245,7 +256,10 @@ def extract(a):
                 if name not in spec_ch:
                     spec_ch[name] = forced.get(name, None)
                     if spec_ch[name] is None:
-                        spec_ch[name] = ev._best_channel(decoded["gt"], reduce_axes=(2, 3))
+                        # The channel whose measured frame means vary most over the
+                        # initial state (no later frame).
+                        spec_ch[name] = ev._best_channel(np.asarray(decoded["gt"])[:K0],
+                                                         reduce_axes=(2, 3))
                     out[f"spectro_channel__{name}"] = spec_ch[name]
                     fmax = decoded["gt"].shape[2] * (500_000.0 / 1024) / 1e3
                     gt_img = ev._stitch(decoded["gt"], spec_ch[name]).astype(np.float32)
@@ -261,6 +275,11 @@ def extract(a):
                                             for x in each]))
                     out["spectro_member"] = member
                 if member is not None and a.spectro_member.startswith("nearest:"):
+                    img = ev._stitch(each[member], spec_ch[name]).astype(np.float32)
+                if a.spectro_member == "first" and len(each) > 1:
+                    # The first seed, fixed in advance: the choice looks at no frame.
+                    member = 0
+                    out["spectro_member"] = member
                     img = ev._stitch(each[member], spec_ch[name]).astype(np.float32)
                 if a.spectro_member == "medoid" and len(each) > 1:
                     # Averaging seeds halves the spectrogram's texture and flattens the mode
@@ -283,6 +302,8 @@ def extract(a):
                     out[f"{which}__{key}__{name}"] = np.nanmean(conv[name](x), axis=-1)
         if key.startswith("donor_"):
             mode = "donor:" + key[len("donor_"):]
+        elif key == "designed":
+            mode = f"file:{a.designed_plan}"
         else:
             mode = "real" if key == "real" else SCENARIOS[key][0].format(f=a.switch_frame)
         entry = torch.load(Path(os.environ["IGNITE_ACT_GLOBAL"]) / f"{a.shot}.pt",
@@ -299,21 +320,24 @@ def extract(a):
 
 # ------------------------------------------------------------------------------ plot
 def _core(gt, k0, n_core):
-    """The ``n_core`` channels with the largest mean |value| over the predicted window."""
+    """The ``n_core`` channels with the largest mean |value| over the initial state
+    (frames before ``k0``; no later frame)."""
     from tokamak_foundation_model.ignite.eval_dynamics import core_channels
 
-    return core_channels(gt, k0, n_core)
+    return core_channels(np.asarray(gt)[:k0], 0, n_core)
 
 
 def _trace(x, channels, smooth):
-    """Mean over ``channels`` of (F, C) frame values, then a centred moving average of
-    ``smooth`` frames (the same for measurement and prediction)."""
+    """Mean over ``channels`` of (F, C) frame values, then a trailing moving average of
+    ``smooth`` frames: frame t is the mean of frames t-smooth+1..t, never a later frame
+    (the same for measurement and prediction)."""
     with np.errstate(invalid="ignore"):
         trace = np.nanmean(x[:, channels], axis=1)
     if smooth > 1:
         kernel = np.ones(smooth)
-        num = np.convolve(np.nan_to_num(trace), kernel, mode="same")
-        den = np.convolve(np.isfinite(trace).astype(float), kernel, mode="same")
+        n = len(trace)
+        num = np.convolve(np.nan_to_num(trace), kernel, mode="full")[:n]
+        den = np.convolve(np.isfinite(trace).astype(float), kernel, mode="full")[:n]
         trace = np.where(den > 0, num / np.maximum(den, 1e-9), np.nan)
     return trace
 
@@ -729,6 +753,10 @@ def main():
     e.add_argument("--donor", action="append", default=[], metavar="SHOT=DIRS",
                    help="rollouts under another shot's actuators (actuator mode donor:SHOT), "
                         "repeatable; DIRS as for --real")
+    e.add_argument("--designed", default="",
+                   help="rollouts under a designer plan (actuator mode file:PLAN); "
+                        "DIRS as for --real")
+    e.add_argument("--designed_plan", default="", help="the plan.npz of --designed")
     e.add_argument("--spectro", default="ece", help="spectrograms, comma-separated (ece, mhr, bes, co2, mirnov); "
                    "the first is the one in the scenario panels")
     e.add_argument("--spectro_channel", default="", help="channel per spectrogram, e.g. co2=1,bes=11 "
@@ -736,9 +764,10 @@ def main():
     e.add_argument("--pred", choices=("pred", "mean"), default="pred",
                    help="prediction to show: sampled codes, or the expected frames (mean__*)")
     e.add_argument("--spectro_member", default="mean",
-                   help="spectrograms of an ensemble: the decoded mean, or the one member closest to it "
-                   "(keeps the measured texture and mode-line wander; traces stay the mean), or "
-                   "nearest:<modality>, the member closest to the measurement on that modality")
+                   help="spectrograms of an ensemble: the decoded mean (mean), the first seed "
+                   "(first: fixed in advance, uses no frame), the member closest to the mean over "
+                   "the predicted window (medoid; looks at later frames), or nearest:<modality>, "
+                   "the member closest to the measurement (looks at the measurement)")
     e.add_argument("--filterscopes", action="store_true",
                    help="also decode the filterscope envelopes, every seed (filterscopes_*)")
     e.add_argument("--camera_member", type=int, default=-1,
@@ -750,7 +779,8 @@ def main():
     q.add_argument("--data", required=True)
     q.add_argument("--out", required=True)
     q.add_argument("--kind", choices=("combined", "validation", "scenarios", "camera"), default="combined")
-    q.add_argument("--smooth", type=int, default=3, help="centred moving average, frames")
+    q.add_argument("--smooth", type=int, default=3,
+                   help="trailing moving average, frames (frame t uses frames <= t)")
     q.add_argument("--n_core", type=int, default=3, help="core channels averaged")
     q.add_argument("--channels", default="", help='override chords, e.g. "cer_ti=24,2,1;cer_rot=19,18,20"')
     q.add_argument("--spectro_ylim", default="mhr=100", help="max frequency (kHz) per spectrogram, e.g. mhr=100,ece=30")

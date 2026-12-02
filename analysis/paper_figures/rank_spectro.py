@@ -4,8 +4,10 @@ For one shot, decodes the measurement and every seed of each named run on all ch
 the five spectrogram modalities, reduces each stitched image to its mode content (the
 excess of ``analysis/demo_spectro_channels.py``) and scores each channel:
 
-  * ``mode``   -- how clearly lines stand out in the measurement (mean 99th-percentile
-                  excess per column over the predicted window)
+  * ``init``   -- how clearly lines stand out in the measured initial state (mean
+                  99th-percentile excess per column before the prediction starts): the
+                  paper's channel choice, which uses no later frame
+  * ``mode``   -- the same over the predicted window (diagnostics only)
   * ``match``  -- correlation of the time-smoothed measured and predicted excess (seed mean)
   * ``replay`` -- mode * max(match, 0)
   * ``resp:<run>`` -- 1 - correlation of the seed-mean excess of <run> and of the
@@ -13,7 +15,8 @@ excess of ``analysis/demo_spectro_channels.py``) and scores each channel:
                   strength (how much the actuator change alters the lines)
 
 Writes ``<out>.json`` (all scores) and ``<out>.npz`` with the stitched measurement, and the
-medoid seed of every run, for the top channels of each score (keys
+medoid seed of every run (closest to the seed mean over the predicted window; ``--member
+first`` for the first seed), for the top channels of each score (keys
 ``gt__<m>__<ch>``, ``pred__<run>__<m>__<ch>``, ``fmax__<m>``).
 
     python rank_spectro.py --shot 204011 --runs real,tq_lin_zero,tq_lin_half,ech_lin_off,ech_lin_half \
@@ -30,6 +33,11 @@ import torch
 
 from tokamak_foundation_model.ignite import eval_dynamics as ev
 from tokamak_foundation_model.ignite import train_dynamics as td
+
+# PAPER_FT_SPEC / PAPER_FT_DECODERS: decode with the fine-tuned decoders, as the figure
+# scripts do (ft_decoders.py). Unset, nothing changes.
+if os.environ.get("PAPER_FT_DECODERS") or os.environ.get("PAPER_FT_SPEC"):
+    import ft_decoders  # noqa: E402,F401
 
 RUNS = Path(os.environ.get("PAPER_FIG_RUN", "/scratch/gpfs/EKOLEMEN/ps9551/ignite/models/ignite_prod_v4/runs/soup_lu18_h16_30"))
 TMPL = "/scratch/gpfs/EKOLEMEN/ps9551/ignite/models/ignite_codecs_v4/{m}/codec_best.pt"
@@ -59,6 +67,10 @@ def main():
     p.add_argument("--switch", type=int, default=0, help="first frame of a scenario's change")
     p.add_argument("--modalities", default="ece,mhr,bes,co2,mirnov")
     p.add_argument("--top", type=int, default=4)
+    p.add_argument("--member", default="medoid", choices=("medoid", "first"))
+    p.add_argument("--keep", default="",
+                   help="channels whose images are stored whatever their rank, "
+                        "'<modality>=<ch>[,...]' (a figure's pinned channel)")
     p.add_argument("--out", required=True)
     a = p.parse_args()
     runs = a.runs.split(",")
@@ -86,7 +98,8 @@ def main():
             cols = g.shape[1]
             k0, ks = int(cols * K0 / F), int(cols * max(a.switch, K0) / F)
             eg = excess(g)
-            row = {"ch": ch, "mode": float(np.mean(np.percentile(eg[:, k0:], 99, axis=0)))}
+            row = {"ch": ch, "init": float(np.mean(np.percentile(eg[:, :k0], 99, axis=0))),
+                   "mode": float(np.mean(np.percentile(eg[:, k0:], 99, axis=0)))}
             sm = {}
             for r in runs:
                 ex = [uniform_filter(excess(ev._stitch(x, ch)), (3, 15)) for x in pred[r]]
@@ -103,16 +116,18 @@ def main():
             rows.append(row)
         scores[name] = rows
         keep = set()
-        for key in ["replay"] + [f"resp:{r}" for r in runs[1:]]:
+        for key in ["init", "replay"] + [f"resp:{r}" for r in runs[1:]]:
             keep |= {r["ch"] for r in sorted(rows, key=lambda r: -r[key])[: a.top]}
+        keep |= {int(x.split("=")[1]) for x in a.keep.split(",") if x.split("=")[0] == name}
         by_ch = {r["ch"]: r for r in rows}
         for ch in sorted(keep):
             images[f"gt__{name}__{ch}"] = ev._stitch(gt, ch).astype(np.float16)
-            m = by_ch[ch][f"medoid:{runs[0]}"]  # the same seed for every run: they match before the switch
+            # The same seed for every run (they match before the switch).
+            m = 0 if a.member == "first" else by_ch[ch][f"medoid:{runs[0]}"]
             for r in runs:
                 images[f"pred__{r}__{name}__{ch}"] = ev._stitch(pred[r][m], ch).astype(np.float16)
                 images[f"mean__{r}__{name}__{ch}"] = ev._stitch(np.mean(pred[r], axis=0), ch).astype(np.float16)
-        for key in ["replay"] + [f"resp:{r}" for r in runs[1:]]:
+        for key in ["init", "replay"] + [f"resp:{r}" for r in runs[1:]]:
             top = sorted(rows, key=lambda r: -r[key])[: a.top]
             print(f"{a.shot} {name:6s} {key:18s} " + "  ".join(f"ch{r['ch']}:{r[key]:.2f}(m{r['match']:+.2f})" for r in top),
                   flush=True)
@@ -120,7 +135,8 @@ def main():
     out = Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.with_suffix(".json").write_text(json.dumps({"shot": a.shot, "runs": runs, "k0": K0, "F": F,
-                                                    "switch": a.switch, "scores": scores}, indent=1))
+                                                    "switch": a.switch, "member": a.member,
+                                                    "scores": scores}, indent=1))
     np.savez_compressed(out.with_suffix(".npz"), **images)
     print("wrote", out.with_suffix(".npz"))
 

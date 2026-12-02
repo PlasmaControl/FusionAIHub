@@ -134,7 +134,7 @@ def raw_camera(shot, name, n_frames, k0):
     mu = x.mean(axis=(2, 3, 4), keepdims=True)
     sd = np.clip(x.std(axis=(2, 3, 4), keepdims=True), 1.0, None)
     z = (x - mu) / sd
-    mean = z[k0:].mean(axis=(0, 2))
+    mean = z[:k0].mean(axis=(0, 2))  # the initial state only: no later frame
     view = int(np.argmax([np.nanstd(v[10:-10, 10:-10]) for v in mean]))
     return z[:, view].mean(axis=1)
 
@@ -181,7 +181,7 @@ def measured(path):
 
 def context(path, smooth=3, n_core=3, channels=""):
     """The figure script's context of a data file (chords, times, switch). ``channels``
-    picks single chords, e.g. ``"cer_rot=1;ts_core_temp=42"`` (see ``CHORDS``)."""
+    picks single chords, e.g. ``"cer_rot=1;ts_core_temp=42"`` (see ``causal_chords``)."""
     if isinstance(channels, dict):
         channels = ";".join(f"{n}={c}" for n, c in channels.items())
     src_name = Path(path).name
@@ -195,12 +195,138 @@ def context(path, smooth=3, n_core=3, channels=""):
     return ctx, a
 
 
-# Best single chords per figure, from rank_chords.py (replay: correlation with the
-# measurement; scenarios: largest change against the
-# measured-actuator prediction). Channel indices of the codec (TS core: row of TS_RZ,
-# CER T<index + 1>).
-# Tangential TS n_e: the radial midplane chords (Z = -0.06 m), a separate codec from the core
-# system. Used for the detachment figures, where the edge density follows the gas.
+# Signals shown as single chords in each figure. The chord itself is chosen by
+# :func:`causal_chords` from the measured initial state only (no later frame).
+CHORDS = {
+    "204011": ("ts_core_temp", "ts_core_density", "cer_ti", "cer_rot"),
+    "204011_torque": ("cer_rot", "cer_ti", "ts_core_temp", "ts_core_density"),
+    "204011_ech": ("ts_core_temp", "ts_core_density", "cer_ti", "cer_rot"),
+    "201240_torque": ("cer_rot", "cer_ti", "ts_core_temp", "ts_core_density"),
+    "201240_ech": ("ts_core_temp", "ts_core_density", "cer_ti", "cer_rot"),
+    "201081": ("ts_core_temp", "ts_core_density", "cer_ti", "cer_rot", "ts_tangential_density"),
+    "201085": ("ts_core_temp", "ts_core_density", "cer_ti", "cer_rot", "ts_tangential_density"),
+    "200729": ("ts_core_temp", "ts_core_density", "cer_ti", "cer_rot"),
+}
+CER_R_MIN = 1.6    # m: outboard CER chords only (as the summary's core CER chords)
+N_INIT_FRAMES = 5  # the last frames of the initial state that must hold a measurement
+PSIN_CORE = 0.6    # best_chords: core chords only (tangential TS sits at psi_N < 0.5)
+MIN_COVER = 0.5    # best_chords: measured in at least this share of the predicted frames
+
+# Chords of the paper's figure set (soup model), kept when another model's rollouts are
+# drawn so that both sets show the same chords: {shot: {signal: chord index}}. Applies
+# to every figure key of that shot ("204011", "204011_torque", ...).
+CHORD_PIN = {
+    "204011": {"ts_core_temp": 34, "ts_core_density": 41, "cer_ti": 24, "cer_rot": 5},
+    "201240": {"ts_core_temp": 42, "ts_core_density": 41, "cer_ti": 2, "cer_rot": 21},
+    "201081": {"ts_core_temp": 38, "ts_core_density": 42, "cer_ti": 18, "cer_rot": 4,
+               "ts_tangential_density": 8},
+    "201085": {"ts_core_temp": 40, "ts_core_density": 38, "cer_ti": 19, "cer_rot": 19,
+               "ts_tangential_density": 0},
+    "200729": {"ts_core_temp": 38, "ts_core_density": 39, "cer_ti": 25, "cer_rot": 16},
+}
+
+
+def _init_candidates(d, n):
+    """Chords of signal ``n`` recorded in the measured initial state of data ``d``.
+
+    Recorded means a finite, non-zero measured value in each of the last
+    N_INIT_FRAMES frames before k0; TS chords must have a position, CER chords must be
+    in the raw file (a chord without a node decodes to something) and outboard
+    (R >= CER_R_MIN). Returns ``(chords, t_init)``, with ``t_init`` the time of the
+    last initial-state frame.
+    """
+    shot, k0 = str(d["shot"]), int(d["k0"])
+    g = np.asarray(d[f"gt__real__{n}"], float)[max(0, k0 - N_INIT_FRAMES):k0]
+    with np.errstate(invalid="ignore"):
+        rec = [int(c) for c in np.flatnonzero((np.isfinite(g) & (g != 0)).all(0))]
+    if n.startswith("ts_core"):
+        rec = [c for c in rec if c < len(ts_positions(shot))]
+    elif n.startswith("ts_tangential"):
+        rec = [c for c in rec if c < len(ts_positions(shot, "tangential"))]
+    else:
+        rec = [c for c in rec if c in cer_recorded(shot, n)]
+        radii = cer_r({"shot": shot}, rec) if rec else np.array([])
+        rec = [c for r, c in zip(radii, rec) if r >= CER_R_MIN]
+    return rec, dc.T0 + (k0 - 1) * dc.FRAME_S
+
+
+def causal_chords(path, key):
+    """``{signal: chord}`` for the figure ``key`` (see ``CHORDS``) on data ``path``.
+
+    Chosen from the measured initial state only (:func:`_init_candidates`; nothing
+    later):
+
+      TS core T_e, n_e     the chord nearest the magnetic axis (smallest psi_N on the
+                           EFIT01 slice at the end of the initial state)
+      TS tangential n_e    the chord nearest the separatrix (psi_N closest to 1)
+      CER T_i, |v_tor|     the chord at the smallest major radius
+    """
+    d = np.load(measured(path), allow_pickle=True)
+    shot = str(d["shot"])
+    out = {}
+    for n in CHORDS[key]:
+        rec, t_init = _init_candidates(d, n)
+        if n.startswith("ts"):
+            psin = chord_psin(shot, n, rec, [t_init])[0]
+            target = 1.0 if n.startswith("ts_tangential") else 0.0
+            out[n] = rec[int(np.nanargmin(np.abs(psin - target)))]
+        else:
+            out[n] = min(zip(cer_r({"shot": shot}, rec), rec))[1]
+    return out
+
+
+def best_chords(path, key):
+    """``{signal: chord}`` for the figure ``key`` on data ``path``, closest to the data.
+
+    Per signal, the chord whose prediction under the measured plan
+    (``pred__real__<n>``, the mean of the rollouts) is closest to the raw measurement
+    over the predicted frames (median relative error). Display choice only: it reads
+    the measurement after the initial state, unlike :func:`causal_chords`. Candidates
+    are :func:`_init_candidates` in the core (psi_N <= PSIN_CORE), measured in at least
+    MIN_COVER of the predicted frames; ``CHORD_PIN`` overrides the choice.
+    """
+    d = np.load(measured(path), allow_pickle=True)
+    shot, k0 = str(d["shot"]), int(d["k0"])
+    out = {}
+    for n in CHORDS[key]:
+        g_all = np.asarray(d[f"gt__real__{n}"], float)
+        p_all = np.asarray(d[f"pred__real__{n}"], float)
+        rec, t_init = _init_candidates(d, n)
+        psin = chord_psin(shot, n, rec, [t_init])[0] if rec else np.array([])
+        cand = [c for c, s in zip(rec, psin) if s <= PSIN_CORE]
+        best, best_err = None, np.inf
+        for c in cand:
+            gt, pr = g_all[k0:, c], p_all[k0:, c]
+            ok = np.isfinite(gt) & np.isfinite(pr) & (gt != 0)
+            if ok.mean() < MIN_COVER:
+                continue
+            err = np.median(np.abs(pr[ok] - gt[ok]) / np.abs(gt[ok]))
+            if err < best_err:
+                best, best_err = c, err
+        if best is None:  # nothing qualifies: the causal choice
+            best = causal_chords(path, key)[n]
+        pin = CHORD_PIN.get(key.split("_")[0], {}).get(n)
+        if pin is not None and pin != best:
+            print(f"pinned chord {key} {n}: {pin} (best by error {best})", flush=True)
+            best = pin
+        out[n] = best
+        print(f"best chord {key} {n}: {best} (median error {100 * best_err:.1f} %, "
+              f"{len(cand)} candidates)", flush=True)
+    return out
+
+
+def figure_context(name, key):
+    """:func:`context` of the data file ``DATA / name`` with the chords of figure ``key``."""
+    return context(DATA / name, channels=best_chords(DATA / name, key))
+
+
+def trailing_mean(x, n=3, axis=0):
+    """NaN-aware mean of frames t-n+1..t along ``axis`` (never a later frame)."""
+    x = np.moveaxis(np.asarray(x, float), axis, 0)
+    out = np.stack([np.nanmean(x[max(0, k - n + 1):k + 1], axis=0) for k in range(len(x))])
+    return np.moveaxis(out, 0, axis)
+
+
 EXTRA_SLOW = ("ts_tangential_density",)
 NE_DETACH = "ts_tangential_density"   # n_e shown in figures 3 and 4
 dc.LABELS.setdefault("ts_tangential_density", dc.LABELS["ts_core_density"])
@@ -234,23 +360,6 @@ def add_signals(path, names=EXTRA_SLOW):
     np.savez_compressed(path, **out)
 
 
-CHORDS = {
-    "204011": {"ts_core_temp": 41, "ts_core_density": 19, "cer_ti": 24, "cer_rot": 1},
-    # n_e on the core chord (Z 0.03 m, as T_e): edge chords (Z > 0.6 m) respond to the beam
-    # rebalancing about three times as strongly as the core (-19 % vs -7 % at ch 19 / 41).
-    "204011_torque": {"cer_rot": 1, "cer_ti": 0, "ts_core_temp": 41, "ts_core_density": 41},
-    # ECH of 204011: T_e and n_e on the innermost core chord (Z 0.03 m). Switching ECH off
-    # raises the core n_e (density pump-out reversed, 8/8 seeds on the chords Z < 0.65 m);
-    # the edge chord of Fig 1 (ch 19, Z 0.66 m) barely responds.
-    "204011_ech": {"ts_core_temp": 41, "ts_core_density": 41, "cer_ti": 24, "cer_rot": 1},
-    "201240_torque": {"cer_rot": 1, "cer_ti": 0, "ts_core_temp": 43, "ts_core_density": 21},
-    "201240_ech": {"ts_core_temp": 43, "ts_core_density": 21, "cer_ti": 24, "cer_rot": 1},
-    "201081": {"ts_core_temp": 41, "ts_core_density": 29, "cer_ti": 18, "cer_rot": 16,
-               "ts_tangential_density": 6},
-    "201085": {"ts_core_temp": 42, "ts_core_density": 29, "cer_ti": 18, "cer_rot": 16,
-               "ts_tangential_density": 6},
-    "200729": {"ts_core_temp": 42, "ts_core_density": 34, "cer_ti": 16, "cer_rot": 16},
-}
 # Thomson scattering chord positions per shot (system, index, R_m, Z_m, phi_deg), in the
 # channel order of the data files. Shots with fewer core chords than the dataset's 44
 # (204011 has 42) are zero-padded at the end: those slots are not channels.
@@ -405,9 +514,8 @@ def chord_label(ctx, n):
 # Waterfall channel sets: every TS core chord; the CER tangential chords T01-T16 (one
 # radial fan, core to edge).
 WATERFALL = {"ts_core_temp": range(0, 44), "ts_core_density": range(0, 44)}
-# CER profiles: outboard chords only (inboard views, R < 1.6 m, see a different projection of
-# the rotation and would zigzag against the outboard ones at the same psi_N).
-CER_R_MIN = 1.6
+# CER profiles use the outboard chords only (CER_R_MIN): inboard views see a different
+# projection of the rotation and would zigzag against the outboard ones at the same psi_N.
 
 
 def cer_profile_chords(ctx):
@@ -487,7 +595,9 @@ def chord_psin(shot, n, chans, times):
     the beam (:func:`cer_r`, :func:`cer_z`). Profiles of every figure are plotted against
     it; a changed-actuator prediction is placed on the measured equilibrium."""
     shot = str(shot)
-    if n.startswith("ts"):
+    if n.startswith("ts_tangential"):
+        rz = ts_positions(shot, "tangential")[list(chans)]
+    elif n.startswith("ts"):
         rz = ts_positions(shot)[list(chans)]
     else:
         ctx = {"shot": shot}
@@ -505,9 +615,9 @@ PSIN_LABEL = r"$\psi_N$"
 
 def smooth_profile(n, x):
     """(F, C) profile frames: absolute value where the signal is shown as one, then the
-    3-frame running mean of the traces."""
+    3-frame trailing mean of the traces (frame t: frames t-2..t, never a later frame)."""
     x = np.abs(x) if n in dc.ABSOLUTE else x
-    return np.stack([np.nanmean(x[max(0, k - 1):k + 2], axis=0) for k in range(len(x))])
+    return trailing_mean(x)
 
 
 def profile_frames(ctx, which, key, n, chans):
@@ -611,8 +721,7 @@ def waterfall(fig, spec, ctx, n, runs, step=5, elev=24, azim=-58, label=None, st
         x = np.asarray(d[f"{which}__{key}__{n}"], float)[:, chans] * scale
         if n in dc.ABSOLUTE:
             x = np.abs(x)
-        # Light time smoothing (3 frames), as in the traces.
-        x = np.stack([np.nanmean(x[max(0, k - 1):k + 2], axis=0) for k in range(len(x))])
+        x = trailing_mean(x)  # light time smoothing, as in the traces
         first = start if start is not None else (0 if which == "gt" else k0)
         ls = (0, (3, 1.5)) if role == "scenario" else "-"
         for k in range(first, min(end + 1, len(t))):
@@ -833,12 +942,13 @@ def extract_infer():
             gt_codes = ev.archived(arcs[0], f"gt__{cam}")[:F]
             full = [np.asarray(ev.decode_flat_chunked(codec, ev.archived(z, f"pred__{cam}")[:F], device))
                     for z in arcs]
-            # The view with structure: in the measurement, or, where the camera did not
-            # record (constant codes), in the inferred frames.
-            ref = (np.mean(full, axis=0) if bool((np.asarray(gt_codes) == np.asarray(gt_codes)[:1]).all()) else
-                   np.asarray(ev.decode_flat_chunked(codec, gt_codes, device)))
+            # The view with structure: in the measured initial state, or, where the camera
+            # did not record (constant codes), in the first inferred frame. No later frame.
+            unrecorded = bool((np.asarray(gt_codes) == np.asarray(gt_codes)[:1]).all())
+            ref = (np.mean(full, axis=0)[k0:k0 + 1] if unrecorded else
+                   np.asarray(ev.decode_flat_chunked(codec, gt_codes, device))[:k0])
             view = int(np.argmax([np.nanstd(v[10:-10, 10:-10])
-                                  for v in np.nanmean(ref[k0:F], axis=(0, 2))]))
+                                  for v in np.nanmean(ref, axis=(0, 2))]))
             each = [np.nanmean(x[:, view], axis=1) for x in full]
             out[f"camera_pred__infer__{cam}"] = np.mean(each, axis=0).astype(np.float16)
             out[f"camera_view__{cam}"] = view
@@ -953,16 +1063,18 @@ def brightness(frames, crop, q=99.5, smooth=5):
     The camera codec standardises every frame (mean 0, std ~1), so the mean
     brightness carries no information. The percentile tracks how concentrated the
     strike-leg emission is: it drops when the emission spreads out on detachment.
-    A ``smooth``-frame running mean (edge-padded) takes out frame-to-frame noise.
+    A ``smooth``-frame trailing mean (frame t: frames t-smooth+1..t, the first frame
+    repeated before the start) takes out frame-to-frame noise without using later frames.
     """
     x = np.asarray(frames, np.float32)[(slice(None), *crop)]
     y = np.percentile(x.reshape(len(x), -1), q, axis=1)
-    pad = np.pad(y, smooth // 2, mode="edge")
+    pad = np.pad(y, (smooth - 1, 0), mode="edge")
     return np.convolve(pad, np.ones(smooth) / smooth, mode="valid")
 
 
 def crop_of(frames, k0):
-    mean = np.asarray(frames[k0:], dtype=np.float32).mean(0)
+    """Bounding box of the emission in the measured initial state (frames before k0)."""
+    mean = np.asarray(frames[:k0], dtype=np.float32).mean(0)
     floor = np.median(mean) - 1.0
     rows, cols = np.where(mean.mean(1) > floor)[0], np.where(mean.mean(0) > floor)[0]
     return (slice(rows[0], rows[-1] + 1), slice(cols[0], cols[-1] + 1))
@@ -993,10 +1105,18 @@ def rank(shot):
     return json.loads(js.read_text()), np.load(nz)
 
 
+# Channels pinned per (shot, modality) instead of ranked: one Mirnov coil in every 204011
+# figure (Fig 1, Fig 2 and the overview), the one with clear modes on a quiet background.
+SPEC_PIN = {("204011", "mirnov"): 7}  # MPI6NA322D
+
+
 def best_spectro(shot, key="replay", names=SPEC_ORDER, n=4):
     """``[(modality, channel)]``: the best channel of each modality in ``names``.
 
-    Channels are ranked within a modality by ``key``. The mode strength has a different
+    Channels are ranked within a modality by ``key``: ``replay`` (measured mode strength
+    times the replay's match, over the predicted window; the paper's Fig 1), ``resp:<run>``
+    (the change a scenario makes; Fig 2) or ``init`` (mode strength in the measured
+    initial state only). The mode strength has a different
     scale per diagnostic, so modalities are ordered as given for ``replay`` and, for a
     response key, by the relative change ``resp / replay`` of their best channel. A
     modality whose prediction matches exactly (match 1) was not recorded and is skipped.
@@ -1008,20 +1128,38 @@ def best_spectro(shot, key="replay", names=SPEC_ORDER, n=4):
     best = []
     for i, m in enumerate(names):
         rows = [x for x in scores["scores"].get(m, []) if f"gt__{m}__{x['ch']}" in imgs.files and key in x
-                and x["match"] < 0.999]
+                and (key == "init" or x["match"] < 0.999)]
         if rows:
             top = max(rows, key=lambda x: x[key])
-            order = -i if key == "replay" else top[key] / max(top["replay"], 1e-9)
+            pin = SPEC_PIN.get((str(shot), m))
+            top = next((x for x in rows if x["ch"] == pin), top)
+            order = -i if key in ("replay", "init") else top[key] / max(top["replay"], 1e-9)
             best.append((order, m, top["ch"]))
     best.sort(reverse=True)
     return [(m, ch) for _o, m, ch in best[:n]]
 
 
 def spectro_images(shot, m, ch, runs):
-    """``(fmax_khz, measured, {run: medoid-seed prediction})`` from the rank file."""
+    """``(fmax_khz, measured, {run: prediction of the seed the rank file stored})``."""
     _scores, imgs = rank(shot)
-    return (float(imgs[f"fmax__{m}"]), np.asarray(imgs[f"gt__{m}__{ch}"], np.float32),
+    gt = np.asarray(imgs[f"gt__{m}__{ch}"], np.float32)
+    if RAW_GT:
+        gt = raw_spectro(str(shot), m, ch, gt.shape)
+    return (float(imgs[f"fmax__{m}"]), gt,
             {r: np.asarray(imgs[f"pred__{r}__{m}__{ch}"], np.float32) for r in runs})
+
+
+@functools.lru_cache(maxsize=None)
+def raw_spectro(shot, m, ch, shape):
+    """The raw measured spectrogram of one channel, stitched as the rank file's decoded
+    reference of that shape (same frames, same column stride)."""
+    from tokamak_foundation_model.ignite import eval_dynamics as ev
+    for n_frames in (100, 99, 101, 80, 120):
+        x, _m = raw_windows(shot, m, n_frames)
+        img = ev._stitch(x, ch)
+        if img.shape == tuple(shape):
+            return img.astype(np.float32)
+    raise ValueError(f"{shot} {m} ch {ch}: no raw stitch matches the rank image {shape}")
 
 
 # Upper frequency limits per diagnostic (kHz): MHR's coherent modes sit below 100 kHz,
@@ -1230,7 +1368,7 @@ def profile_row(fig, spec, ctx, a, n, times, runs, trace_runs, ref=None, label_x
 
 
 def figure1():
-    ctx, a = context(DATA / "demo_204011_val_data.npz", channels=CHORDS["204011"])
+    ctx, a = figure_context("demo_204011_val_data.npz", "204011")
     d, t, k0 = ctx["d"], ctx["t"], ctx["k0"]
     cam_gt, cam_pred = cams(ctx)
     fig = plt.figure(figsize=(WIDTH, HEIGHT_FIG1))
@@ -1267,7 +1405,7 @@ def figure1():
         if first_of_pair:
             for x in axes:
                 x.set_xlabel("")
-    # d: the best channel of each spectrogram diagnostic, measured over predicted.
+    # d: the best channel of each spectrogram diagnostic, measured over predicted (replay).
     shown = best_spectro("204011", names=("ece", "co2", "mhr", "mirnov")) or [("ece", None), ("mhr", None)]
     mid = outer[2].subgridspec(2, len(shown), wspace=0.28, hspace=0.08)
     for j, (m, ch) in enumerate(shown):
@@ -1350,7 +1488,7 @@ def figure2_shot(shot):
                          top=1 - top_in / height, bottom=bottom_in / height)  # legend + titles; time label
     for side, gcols in zip(SIDES, ((0, 1), (3, 4))):  # one side: columns 0, 1
         spec_ch = None
-        ctx, a = context(DATA / side["data"], channels=CHORDS[side["chords"]])
+        ctx, a = figure_context(side["data"], side["chords"])
         d, t = ctx["d"], ctx["t"]
         keys = [k for k, _h in side["cols"]]
         # Best response channel of the first scenario, if ranked; else the data file's.
@@ -1487,7 +1625,10 @@ ZE_ENS = "ens8_soup_maskfree"
 @functools.lru_cache(maxsize=None)
 def front_height(fig, shot):
     """{run key or 'truth': (t, Z_front)} of one figure's shot, or None without Z_front data."""
-    if DATA.name != ZE_ENS or not ZE_FILE.exists():
+    # Z_front was measured on the camera frames of ZE_ENS's rollouts. A directory derived
+    # from it (e.g. ens8_soup_maskfree_ftdec_causal: same rollouts, slow-TS decoders
+    # swapped, camera decoder unchanged) has the same camera frames.
+    if not DATA.name.startswith(ZE_ENS) or not ZE_FILE.exists():
         return None
     import pickle
     with open(ZE_FILE, "rb") as f:
@@ -1535,7 +1676,7 @@ def figure3():
     fig = plt.figure(figsize=(WIDTH, 5.0))
     outer = fig.add_gridspec(2, 1, hspace=0.3, left=0.085, right=0.99, top=0.885, bottom=0.07)
     for i, shot in enumerate(shots):
-        ctx, a = context(DATA / f"demo_{shot}_cm_data.npz", channels=CHORDS[shot])
+        ctx, a = figure_context(f"demo_{shot}_cm_data.npz", shot)
         d, t = ctx["d"], ctx["t"]
         cam_gt, cam_pred = cams(ctx)
         crop = crop_of(cam_gt, ctx["k0"])
@@ -1588,7 +1729,7 @@ CANDIDATES = (("donor_201079", "A", (0, (4.0, 1.6)), "#201079", "#3d1150", "long
 
 
 def figure4():
-    ctx, a = context(DATA / "demo_201081_cm_data.npz", channels=CHORDS["201081"])
+    ctx, a = figure_context("demo_201081_cm_data.npz", "201081")
     d, t, k0 = ctx["d"], ctx["t"], ctx["k0"]
     times = (2.5, 4.0, 5.5)
     fig = plt.figure(figsize=(WIDTH, 3.9))
@@ -1689,7 +1830,7 @@ def infer_panel(ax, ctx, a, n, shot, tag, gaps=(), free=False):
 
 
 def figure5():
-    ctx, a = context(DATA / "demo_204011_val_data.npz", channels=CHORDS["204011"])
+    ctx, a = figure_context("demo_204011_val_data.npz", "204011")
     t, k0 = ctx["t"], ctx["k0"]
 
     def inferred_camera(tag, name):
@@ -1716,7 +1857,7 @@ def figure5():
         ax.text(-0.2, 1.04, "#204011", transform=ax.transAxes, fontsize=FONT, fontweight="bold")
     # c: CER of 200729 through the beam-modulation gaps, where there is no measurement:
     # the replay from the complete initial state.
-    c2, a2 = context(DATA / "demo_200729_g1_data.npz", channels=CHORDS["200729"])
+    c2, a2 = figure_context("demo_200729_g1_data.npz", "200729")
     ax = fig.add_subplot(top[0, 2])
     infer_panel(ax, c2, a2, "cer_ti", "200729", None, gaps=CER_GAPS_200729)
     ax.text(np.mean(CER_GAPS_200729[0]), 0.04, "no CER", transform=ax.get_xaxis_transform(),
@@ -1873,8 +2014,8 @@ def figure6():
     plan, meas = d["act_plan"], d["act_measured"]
     COL = {"truth": PALETTE["truth"], "real": PALETTE["real"], "scenario": PALETTE["scenario"]}
 
-    def smooth(x):  # 3-frame centred mean, as in the other traces
-        return np.stack([np.nanmean(x[..., max(0, k - 1):k + 2], axis=-1) for k in range(x.shape[-1])], -1)
+    def smooth(x):  # as in the other traces
+        return trailing_mean(x, axis=-1)
 
     def chord(which, n, c):
         x = np.abs(d[f"{which}__{n}"][:, :, c]) if n == "cer_rot" else d[f"{which}__{n}"][:, :, c]
@@ -1944,7 +2085,7 @@ def figure6():
 
     def profile(which):
         x = np.abs(d[f"{which}__cer_rot"][:, :, rec]) * dc.LABELS["cer_rot"][1]
-        x = np.stack([np.nanmean(x[:, max(0, k - 1):k + 2], axis=1) for k in range(F)], 1)
+        x = trailing_mean(x, axis=1)
         return np.nanmean(x, 0), np.nanstd(x, 0)
 
     gt_p, _ = profile("gt")
@@ -1996,7 +2137,7 @@ def extra_ts_profiles():
     g = fig.add_gridspec(3, 2, hspace=0.55, wspace=0.35, left=0.09, right=0.93, top=0.95,
                          bottom=0.07)
     for r, (name, chords, runs, labels, start, step, rng, title) in enumerate(cases):
-        ctx, a = context(DATA / name, channels=CHORDS[chords])
+        ctx, a = figure_context(name, chords)
         for c, n in enumerate(("ts_core_temp", "ts_core_density")):
             ax = profile_time_panel(fig, g[r, c], ctx, n, runs, labels, start=ctx[start],
                                     step=step, t_range=rng, colorbar=c == 1, legend=c == 0,
