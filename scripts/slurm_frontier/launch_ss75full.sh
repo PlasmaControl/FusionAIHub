@@ -79,6 +79,9 @@ export VAL_WINDOW_SAMPLE=${VAL_WINDOW_SAMPLE:-}
 export VAL_WINDOWS_PER_SHOT=${VAL_WINDOWS_PER_SHOT:-10} VAL_WINDOWS=${VAL_WINDOWS:-256}
 export SPLIT_SEED=${SPLIT_SEED:-42} TEST_FRAC=${TEST_FRAC:-0.05} VAL_N=${VAL_N:-438}
 export TRAIN_CAP=${TRAIN_CAP:-0} MASK_ABSENT=${MASK_ABSENT:-0} NUM_WORKERS=${NUM_WORKERS:-2}
+# With MASK_ABSENT=1: mask only these modalities when absent ('+'-separated, e.g.
+# tangtv_lower+tangtv_upper = no loss on a camera that did not record); empty = all.
+export MASK_ABSENT_ONLY=${MASK_ABSENT_ONLY:-}
 # Checkpointing
 export CKPT_EVERY=${CKPT_EVERY:-200}
 # SNAPSHOT_EVERY: frozen dynamics_step<N>.pt every N steps, scored by scorecard_watch.sh.

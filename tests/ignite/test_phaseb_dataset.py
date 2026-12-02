@@ -569,3 +569,27 @@ def test_phase_timer_knows_every_phase_the_trainer_laps():
     timer = td._PhaseTimer(torch.device("cpu"))
     timer.lap("rollout")
     assert "rollout" in timer.summary()
+
+
+def test_mask_absent_only_keeps_other_modalities_weighted(tmp_path):
+    """--mask_absent_only masks only the listed modalities; an absent modality outside
+    the list counts as present, so it keeps its loss weight."""
+    import json
+    from types import SimpleNamespace
+
+    path = tmp_path / "_presence.json"
+    path.write_text(json.dumps({"presence": {
+        "s1": {"a": False, "b": False},
+        "s2": {"a": True, "b": False},
+    }}))
+    fake = SimpleNamespace(
+        config=SimpleNamespace(presence_path=str(path), mask_absent_only="a"),
+        model_cfg=_tiny(), is_main=False,
+    )
+    presence = td.Trainer._load_presence(fake)
+    assert presence == {"s1": {"a": False, "b": True}, "s2": {"a": True, "b": True}}
+    fake.config.mask_absent_only = ""
+    assert td.Trainer._load_presence(fake)["s1"] == {"a": False, "b": False}
+    fake.config.mask_absent_only = "a+nope"
+    with pytest.raises(ValueError, match="unknown modalities"):
+        td.Trainer._load_presence(fake)

@@ -152,6 +152,9 @@ EXTRA=()
 [ "${MASK_ABSENT}" = "1" ] && EXTRA+=(--mask_absent)
 [ "${BALANCE_PRESENCE:-0}" = "1" ] && EXTRA+=(--balance_presence)
 [ -n "${PRESENCE_PATH:-}" ] && EXTRA+=(--presence_path "${PRESENCE_PATH}")
+# MASK_ABSENT_ONLY: mask only these modalities when absent, '+'-separated
+# (e.g. tangtv_lower+tangtv_upper); empty masks every absent modality.
+[ -n "${MASK_ABSENT_ONLY:-}" ] && EXTRA+=(--mask_absent_only "${MASK_ABSENT_ONLY}")
 
 if [ "${BUILD_PRESENCE:-0}" = "1" ]; then
   # Rebuild <cache>/_presence.json, the absent-diagnostic mask that --mask_absent uses.

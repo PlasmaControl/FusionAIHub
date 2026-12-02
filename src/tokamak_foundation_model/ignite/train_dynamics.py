@@ -25,6 +25,7 @@ import json
 import math
 import os
 import random
+import re
 import signal
 import time
 from collections import Counter
@@ -1833,6 +1834,11 @@ class TrainConfig:
     presence_path: Optional[str] = _option(
         None, "presence map (default <cache_dir>/_presence.json)"
     )
+    mask_absent_only: str = _option(
+        "",
+        "with --mask_absent: mask only these modalities when absent ('+' or ','"
+        " separated, e.g. tangtv_lower+tangtv_upper); empty = every modality",
+    )
     balance_presence: bool = _option(
         False,
         "weight each modality by 1 / (fraction of train shots recording it); "
@@ -2263,10 +2269,22 @@ class Trainer:
             if self.ddp.world_size > 1:
                 dist.barrier()
         presence = json.loads(path.read_text())["presence"]
+        only = [m for m in re.split(r"[+,\s]+", self.config.mask_absent_only) if m]
+        if only:
+            names = {m.name for m in self.model_cfg.modalities}
+            unknown = sorted(set(only) - names)
+            if unknown:
+                raise ValueError(f"--mask_absent_only: unknown modalities {unknown}")
+            # Every other modality counts as present, so keeps its full loss weight.
+            presence = {
+                shot: {m: (flag or m not in only) for m, flag in flags.items()}
+                for shot, flags in presence.items()
+            }
         if self.is_main:
             self.log(
                 f"[dynamics] MASK_ABSENT on: presence map {path} "
                 f"({len(presence)} shots)"
+                + (f", only {'+'.join(only)}" if only else "")
             )
         return presence
 
