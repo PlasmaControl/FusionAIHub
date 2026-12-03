@@ -5,6 +5,9 @@ Every raw sample inside the window is drawn (no averaging), at its chord's MDSpl
 is stored on rho_N and was fitted on EFIT01 (its ``:EFIT`` node), so it is moved
 to psi_N with that same EFIT01 slice's rho_N(psi_N) (``RHOVN`` on ``PSIN``).
 Rotation is the corrected CER node, omega = ROTC / R (krad/s), ZIPFIT's TROTFIT unit.
+With ``--ignite_dir`` the IGNITE codec reconstruction of the same frame is added (50 ms
+mean per chord, same MDSplus R/Z and EFIT01); its rotation is ROT / R, since IGNITE
+trains on ROT, whose sign is flipped on the core chords.
 
 Input: ``<omega_dir>/<shot>.npz`` from ``analysis/omega/fetch_check.py``.
 
@@ -25,17 +28,19 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 
-from profile_fit_compare import eq_slice, psin_at  # noqa: E402
+from profile_fit_compare import chord_geometry, eq_slice, psin_at  # noqa: E402
 
-RAW, ZIP = "tab:blue", "black"
+RAW, ZIP, PRED = "tab:blue", "black", "tab:orange"
 WINDOW_S = 0.05
+IGNITE_SIGNAL = {"te": "ts_core_temp", "ne": "ts_core_density", "ti": "cer_ti",
+                 "omega": "cer_rot"}
 
 # row -> (label, ZIPFIT node, raw scale)
 ROWS = (
     ("te", r"$T_e$ (keV)", "etempfit", 1e-3),
     ("ne", r"$n_e$ ($10^{19}$ m$^{-3}$)", "edensfit", 1e-19),
     ("ti", r"$T_i$ (keV)", "itempfit", 1e-3),
-    ("omega", r"$\omega_{tor}$ = ROTC/R (krad/s)", "trotfit", 1.0),
+    ("omega", r"$\omega_{tor}$ (krad/s)", "trotfit", 1.0),
 )
 
 
@@ -88,30 +93,52 @@ def main(argv=None):
     p.add_argument("--omega_dir", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--shots", default="204011,200729,201240,201081,201085")
-    p.add_argument("--time", type=float, default=3.0, help="Window start (s).")
+    p.add_argument("--time", type=float, default=3.0,
+                   help="Window start (s); must be a frame start, 1.0 + k * 0.05.")
+    p.add_argument("--ignite_dir", default=None,
+                   help="Directory of <shot>_profiles.npz from profile_codec_examples.py; "
+                   "adds the IGNITE codec reconstruction of the same frame.")
     args = p.parse_args(argv)
 
     shots = args.shots.split(",")
     t0, t1 = args.time, args.time + WINDOW_S
     tc = 0.5 * (t0 + t1)
+    frame = int(round((t0 - 1.0) / WINDOW_S))
     fig, axes = plt.subplots(len(ROWS), len(shots), figsize=(3.6 * len(shots), 2.7 * len(ROWS)),
                              squeeze=False)
     for col, shot in enumerate(shots):
         m = np.load(Path(args.omega_dir) / f"{shot}.npz")
         f01, rho01, gt = eq_slice(m, "EFIT01", tc)
         psin_grid = m["EFIT01__PSIN"]
+        ig = None
+        if args.ignite_dir and (Path(args.ignite_dir) / f"{shot}_profiles.npz").exists():
+            ig = np.load(Path(args.ignite_dir) / f"{shot}_profiles.npz")
+            geo = chord_geometry(m, tc)
         for row, (kind, label, node, scale) in enumerate(ROWS):
             ax = axes[row, col]
             x, y = raw_points(m, kind, t0, t1, f01)
-            ax.plot(x, y * scale, "o", ms=3, color=RAW, label="MDSplus raw samples")
+            ax.plot(x, y * scale, "o", ms=3, color=RAW,
+                    label="MDSplus raw samples (rotation: ROTC/R)")
+            if ig is not None:
+                name = IGNITE_SIGNAL[kind]
+                r, z = geo["ts" if kind in ("te", "ne") else "cer"]
+                xi = psin_at(f01, r, z)
+                # 50 ms mean of the frame's five decoded 10 ms samples per chord
+                with np.errstate(invalid="ignore"):
+                    yi = np.nanmean(ig[f"recon__{name}"][frame], axis=-1)
+                yi = yi / r if kind == "omega" else yi * scale  # ROT km/s / m = krad/s
+                order = np.argsort(np.where(np.isfinite(xi), xi, np.inf))
+                order = order[np.isfinite(xi[order]) & np.isfinite(yi[order])]
+                ax.plot(xi[order], yi[order], ".-", ms=3, lw=1.2, color=PRED,
+                        label="IGNITE codec reconstruction, 50 ms mean (rotation: ROT/R)")
             if x.size == 0:
-                ax.text(0.5, 0.4, "no raw sample in window", transform=ax.transAxes,
+                ax.text(0.5, 0.3, "no raw sample in window", transform=ax.transAxes,
                         ha="center", color="0.5", fontsize=8)
             zp = zipfit_on_psin(m, node, tc, rho01, psin_grid)
             if zp is not None:
-                ax.plot(zp[0], zp[1], "-", lw=1.5, color=ZIP, label="ZIPFIT01")
+                ax.plot(zp[0], zp[1], "-", lw=1.5, color=ZIP, label="ZIPFIT01 (rotation: TROTFIT)")
             else:
-                ax.text(0.5, 0.5, "no ZIPFIT", transform=ax.transAxes, ha="center",
+                ax.text(0.5, 0.6, "no ZIPFIT", transform=ax.transAxes, ha="center",
                         color="0.5", fontsize=8)
             ax.axvline(1.0, color="0.6", lw=0.8, ls="--")
             ax.set_xlim(0, 1.2)
@@ -119,10 +146,17 @@ def main(argv=None):
             if col == 0:
                 ax.set_ylabel(label)
             if row == 0:
-                ax.text(0.02, 0.97, f"{shot}  {t0:.2f}-{t1:.2f} s\nEFIT01 slice {gt:.2f} s",
+                ax.text(0.02, 0.97,
+                        f"{shot}  {1e3 * t0:.0f}-{1e3 * t1:.0f} ms\n"
+                        f"EFIT01 slice {1e3 * gt:.0f} ms",
                         transform=ax.transAxes, va="top", fontsize=8)
-    handles, labels = axes[0, 0].get_legend_handles_labels()
-    fig.legend(handles, labels, loc="lower center", ncol=2, fontsize=9)
+    handles, labels = [], []
+    for ax in axes.ravel():
+        for h, lab in zip(*ax.get_legend_handles_labels()):
+            if lab not in labels:
+                handles.append(h)
+                labels.append(lab)
+    fig.legend(handles, labels, loc="lower center", ncol=3, fontsize=9)
     fig.tight_layout(rect=(0, 0.03, 1, 1))
     fig.savefig(args.out, dpi=130)
     print("wrote", args.out)
