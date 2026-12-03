@@ -19,8 +19,14 @@ Figures:
 
 ``profiles_t<time>.png``
     Rows are signals, columns are shots, at one time sample.
+``profiles_psin_t<time>.png``
+    The same against psi_N, for shots with an EFIT01 time series
+    (``geqdsk_<shot>.npz`` from ``analysis/paper_figures/fetch_geqdsk.py``).
 ``traces_<shot>.png``
     Time traces of a few chords over the whole shot, 10 ms samples.
+
+Each ``<shot>_profiles.npz`` holds ``meas__<m>`` / ``recon__<m>`` (F, C, 5) in physical
+units, ``pos__<m>`` (C,) and, with EFIT, ``psin__<m>`` (F, C) at each frame centre.
 
 Usage::
 
@@ -84,10 +90,40 @@ def chord_positions(path, name, n_channels):
     _, _, pattern, axis = SIGNALS[name]
     if axis == "index":
         return np.arange(1, n_channels + 1, dtype=float)
+    r, z = chord_rz(path, name, n_channels)
+    return z if axis == "z" else r
+
+
+def chord_rz(path, name, n_channels):
+    """(R, Z) in m of each channel of ``name``; NaN where the table has none."""
     rows = {r["id"]: r for r in csv.DictReader(open(path))}
-    key = "z1_m" if axis == "z" else "r1_m"
-    values = [rows[pattern.format(i=i, n=i + 1)][key] for i in range(n_channels)]
-    return np.array([float(v) if v else np.nan for v in values])
+    pattern = SIGNALS[name][2]
+    out = []
+    for key in ("r1_m", "z1_m"):
+        values = [rows[pattern.format(i=i, n=i + 1)][key] for i in range(n_channels)]
+        out.append(np.array([float(v) if v else np.nan for v in values]))
+    return out[0], out[1]
+
+
+def chord_psin(efit_path, r, z, n_frames):
+    """Normalised poloidal flux of each chord at each frame centre, (F, C).
+
+    Uses the EFIT slice nearest each frame centre (EFIT01 from
+    ``analysis/paper_figures/fetch_geqdsk.py``: ``PSIRZ`` is (t, Z, R) on the
+    ``R``/``Z`` grid, ``GTIME`` in ms). psi_N = (psi - psi_axis) / (psi_bdry - psi_axis).
+    """
+    from scipy.interpolate import RegularGridInterpolator
+
+    eq = np.load(efit_path)
+    gtime = eq["GTIME"] / 1e3
+    ok = np.isfinite(r) & np.isfinite(z)
+    points = np.stack([z[ok], r[ok]], axis=1)
+    psin = np.full((n_frames, r.size), np.nan)
+    for f in range(n_frames):
+        k = int(np.argmin(np.abs(gtime - (T0 + (f + 0.5) * FRAME_S))))
+        psi = RegularGridInterpolator((eq["Z"], eq["R"]), eq["PSIRZ"][k])(points)
+        psin[f, ok] = (psi - eq["SSIMAG"][k]) / (eq["SSIBRY"][k] - eq["SSIMAG"][k])
+    return psin
 
 
 @torch.no_grad()
@@ -162,6 +198,43 @@ def plot_profiles(data, shots, splits, positions, time, path):
     plt.close(fig)
 
 
+PSIN_SIGNALS = ("ts_core_temp", "ts_core_density", "cer_ti", "cer_rot")
+
+
+def plot_profiles_psin(data, psin, shots, splits, time, path):
+    """Profiles against psi_N at one time sample; rows are signals, columns shots."""
+    frame = int(round((time - T0) / FRAME_S - 0.5))
+    sample = int(round((time - T0 - frame * FRAME_S) / SAMPLE_S))
+    fig, axes = plt.subplots(
+        len(PSIN_SIGNALS), len(shots), figsize=(3.4 * len(shots), 2.5 * len(PSIN_SIGNALS)),
+        squeeze=False,
+    )
+    for col, shot in enumerate(shots):
+        for row, name in enumerate(PSIN_SIGNALS):
+            ax = axes[row, col]
+            label, scale, _, _ = SIGNALS[name]
+            x = psin[shot][name][frame]
+            meas = data[shot][name]["meas"][frame, :, sample] * scale
+            recon = data[shot][name]["recon"][frame, :, sample] * scale
+            order = np.argsort(x)
+            order = order[np.isfinite(x[order])]
+            ax.plot(x[order], meas[order], "o", ms=3.5, color=TRUTH, label="measured")
+            ax.plot(x[order], recon[order], ".-", ms=2.5, lw=1.2, color=PRED,
+                    label="codec reconstruction")
+            ax.axvline(1.0, color="0.6", lw=0.8, ls="--")
+            ax.set_xlim(0, 1.25)
+            ax.set_xlabel(r"$\psi_N$ (EFIT01)")
+            if col == 0:
+                ax.set_ylabel(label)
+            if row == 0:
+                ax.text(0.02, 0.97, f"{shot} ({splits[shot]})", transform=ax.transAxes,
+                        va="top", fontsize=9)
+    axes[0, -1].legend(loc="upper right", fontsize=8)
+    fig.tight_layout()
+    fig.savefig(path, dpi=130)
+    plt.close(fig)
+
+
 def plot_traces(data, shot, channels, path, t_end=None):
     names = list(SIGNALS)
     fig, axes = plt.subplots(len(names), 1, figsize=(10, 2.2 * len(names)), sharex=True)
@@ -212,6 +285,10 @@ def main(argv=None):
         IGNITE / "ignite_prod_v4/runs/ss75g_l48_spec3_h16/split_shots.json"))
     p.add_argument("--tend", default=str(IGNITE / "ignite_prod_v4/tend_ip_fallback.json"),
                    help="Plasma end times (s) per shot, for the trace axis.")
+    p.add_argument("--efit_dir",
+                   default="/scratch/gpfs/EKOLEMEN/ps9551/ignite/paper_figures/data8_maskfree_ftspec",
+                   help="Directory of geqdsk_<shot>.npz (fetch_geqdsk.py); shots that "
+                   "have one also get psi_N per chord and the psi_N figure.")
     for k, v in DEFAULTS.items():
         p.add_argument(f"--{k}", default=v)
     args = p.parse_args(argv)
@@ -235,9 +312,15 @@ def main(argv=None):
         n: chord_positions(args.geometry, n, codecs[n][1].channels) for n in names
     }
 
-    data, summary = {}, {}
+    rz = {n: chord_rz(args.geometry, n, codecs[n][1].channels) for n in PSIN_SIGNALS}
+
+    data, summary, psin = {}, {}, {}
     for shot in shots:
         data[shot] = shot_profiles(shot, codecs, convert, args)
+        efit = Path(args.efit_dir) / f"geqdsk_{shot}.npz"
+        if efit.exists():
+            F = data[shot][PSIN_SIGNALS[0]]["meas"].shape[0]
+            psin[shot] = {n: chord_psin(efit, *rz[n], F) for n in PSIN_SIGNALS}
         summary[shot] = {"split": splits[shot]}
         for n in names:
             d = data[shot][n]
@@ -254,11 +337,17 @@ def main(argv=None):
             **{f"meas__{n}": data[shot][n]["meas"].astype(np.float32) for n in names},
             **{f"recon__{n}": data[shot][n]["recon"].astype(np.float32) for n in names},
             **{f"pos__{n}": positions[n] for n in names},
+            **{f"psin__{n}": v.astype(np.float32) for n, v in psin.get(shot, {}).items()},
         )
         print(shot, json.dumps(summary[shot]))
 
     plot_profiles(data, shots, splits, positions, args.time,
                   out_dir / f"profiles_t{args.time:.2f}.png")
+    with_efit = [s for s in shots if s in psin]
+    if with_efit:
+        plot_profiles_psin(data, psin, with_efit, splits, args.time,
+                           out_dir / f"profiles_psin_t{args.time:.2f}.png")
+    print("psi_N for", with_efit or "no shot (no geqdsk_<shot>.npz)")
     plot_traces(data, shots[0],
                 {n: core_channels(data, shots[0], n) for n in names},
                 out_dir / f"traces_{shots[0]}.png", t_end=tend.get(shots[0]))
