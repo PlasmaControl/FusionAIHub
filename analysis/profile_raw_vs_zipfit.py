@@ -104,6 +104,13 @@ def main(argv=None):
     t0, t1 = args.time, args.time + WINDOW_S
     tc = 0.5 * (t0 + t1)
     frame = int(round((t0 - 1.0) / WINDOW_S))
+    rotc_coef = {}
+    if args.ignite_dir:
+        from rotation_rot_vs_rotc import fit_coefficients  # lazy: it imports this module
+
+        models = {s: np.load(Path(args.omega_dir) / f"{s}.npz") for s in shots}
+        # each shot's ROT -> ROTC coefficients are fitted on the other shots only
+        rotc_coef = {s: fit_coefficients(models, [o for o in shots if o != s]) for s in shots}
     fig, axes = plt.subplots(len(ROWS), len(shots), figsize=(3.6 * len(shots), 2.7 * len(ROWS)),
                              squeeze=False)
     for col, shot in enumerate(shots):
@@ -126,11 +133,23 @@ def main(argv=None):
                 # 50 ms mean of the frame's five decoded 10 ms samples per chord
                 with np.errstate(invalid="ignore"):
                     yi = np.nanmean(ig[f"recon__{name}"][frame], axis=-1)
-                yi = yi / r if kind == "omega" else yi * scale  # ROT km/s / m = krad/s
                 order = np.argsort(np.where(np.isfinite(xi), xi, np.inf))
-                order = order[np.isfinite(xi[order]) & np.isfinite(yi[order])]
-                ax.plot(xi[order], yi[order], ".-", ms=3, lw=1.2, color=PRED,
-                        label="IGNITE codec reconstruction, 50 ms mean (rotation: ROT/R)")
+                if kind == "omega":
+                    # IGNITE trains on ROT (line of sight). Show it as ROT/R and converted
+                    # to ROTC* = a*ROT + k*T_i with its own decoded T_i (km/s / m = krad/s).
+                    with np.errstate(invalid="ignore"):
+                        ti = np.nanmean(ig["recon__cer_ti"][frame], axis=-1) / 1e3
+                    ak = np.array([rotc_coef[shot].get(i + 1, (np.nan, np.nan))
+                                   for i in range(yi.size)])
+                    curves = ((yi / r, "--", "IGNITE rotation as ROT/R (as trained)"),
+                              ((ak[:, 0] * yi + ak[:, 1] * ti) / r, "-",
+                               "IGNITE rotation converted: ROTC*/R"))
+                else:
+                    curves = ((yi * scale, "-", "IGNITE codec reconstruction, 50 ms mean"),)
+                for yv, ls, lab in curves:
+                    o = order[np.isfinite(xi[order]) & np.isfinite(yv[order])]
+                    ax.plot(xi[o], yv[o], marker=".", ls=ls, ms=3, lw=1.2, color=PRED,
+                            label=lab)
             if x.size == 0:
                 ax.text(0.5, 0.3, "no raw sample in window", transform=ax.transAxes,
                         ha="center", color="0.5", fontsize=8)
@@ -157,7 +176,15 @@ def main(argv=None):
                 handles.append(h)
                 labels.append(lab)
     fig.legend(handles, labels, loc="lower center", ncol=3, fontsize=9)
-    fig.tight_layout(rect=(0, 0.03, 1, 1))
+    if rotc_coef:
+        fig.text(0.5, 0.995,
+                 r"rotation row: ROTC$^*$ = $a_{ch}\,$ROT + $k_{ch}\,T_i$ (km/s, $T_i$ in keV), "
+                 r"$\omega$ = v/R;  empirical per-chord fit, each shot fitted on the other shots:  "
+                 r"$a \approx -1.01$ (30$^\circ$-beam chords T1-T7, T17-T22), "
+                 r"$+1.00$ (330$^\circ$-beam chords), $k \approx$ 4.5-6.7 km/s/keV",
+                 ha="center", va="top", fontsize=9,
+                 bbox=dict(boxstyle="round", fc="0.96", ec="0.7"))
+    fig.tight_layout(rect=(0, 0.04, 1, 0.975 if rotc_coef else 1))
     fig.savefig(args.out, dpi=130)
     print("wrote", args.out)
 
