@@ -77,7 +77,7 @@ def fetch(shot):
     conn.openTree("IONS", shot)
     for ch in range(1, 49):
         base = rf"\IONS::TOP.CER.CERAUTO.TANGENTIAL.CHANNEL{ch:02d}"
-        for q in ("TEMP", "ROT", "R", "Z"):
+        for q in ("TEMP", "ROT", "ROTC", "R", "Z"):
             v = get(f"{base}:{q}")
             if v is not None:
                 out[f"cer_t{ch:02d}_{q.lower()}"] = v
