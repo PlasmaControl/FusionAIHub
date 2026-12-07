@@ -78,9 +78,7 @@ DEFAULT_V4_CODECS_DIR = Path("/models/intermediate/mast/v4_5ms/codecs")
 DEFAULT_FPP_CACHE_DIR = Path("/models/intermediate/mast/v4_fpp_5ms/cache")
 DEFAULT_FPP_CODECS_DIR = Path("/models/intermediate/mast/v4_fpp_5ms/codecs")
 DEFAULT_RBB_CKPT = DEFAULT_FPP_CODECS_DIR / "rbb" / "codec_best.pt"
-DEFAULT_SIMBENCH_PROTO_DIR = Path(
-    "/home/nvidia/.gemini/antigravity-cli/brain/bcc5b624-1414-44f9-8e5b-a8f02bc8f385/scratch/simulatorbench_proto"
-)
+DEFAULT_SIMBENCH_PROTO_DIR = Path(__file__).resolve().parent  # holds mast_gs_reconstructor.py (vendored 2026-12-07 from agy scratch)
 DEFAULT_FAIRMAST_GEOM_ZARR = timebase_v4.LEVEL2_DEFAULT / "24649.zarr"
 DEFAULT_SEALED_TEST_LOG = timebase_v4.DEFAULT_V4_ROOT / "eval" / "SEALED_TEST_DONE.json"
 

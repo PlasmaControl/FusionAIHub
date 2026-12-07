@@ -80,9 +80,7 @@ from style import (  # noqa: E402
     style_axes,
 )
 
-DEFAULT_SIMBENCH_PROTO_DIR = Path(
-    "/home/nvidia/.gemini/antigravity-cli/brain/bcc5b624-1414-44f9-8e5b-a8f02bc8f385/scratch/simulatorbench_proto"
-)
+DEFAULT_SIMBENCH_PROTO_DIR = Path(__file__).resolve().parents[1]  # holds mast_gs_reconstructor.py (vendored 2026-12-07 from agy scratch)
 DEFAULT_FAIRMAST_LEVEL2 = Path("/models/mast/fairmast/level2")
 DEFAULT_TOKAMARK_V1 = Path("/models/mast/tokamark/v1")
 DEFAULT_FPP_CACHE = Path("/models/intermediate/mast/v4_fpp_5ms/cache")

@@ -1,0 +1,707 @@
+#!/usr/bin/env python3
+"""TokaMark Per-Task Adaptation & Evaluation for IGNITE-MAST-v1-Small (v4 Backbone).
+
+Standalone script (zero edits to tracked `src/` files) that reuses the exact official
+TokaMark data loaders, continuous input adapters, hybrid readout heads, `masked_smooth_nrmse`,
+`harness.score`, and sealed-test guard from `benchmark_v3.py`, while loading an
+`IGNITEv4Model` checkpoint (e.g., `IGNITE-MAST-v1-Small`, 299M RMSNorm/QK-Norm/SwiGLU/RoPE).
+
+Supports three adaptation modes:
+  - `lora`:   Freeze pretrained v4 backbone weights; inject LoRA (qkv/proj/SwiGLU/act_cross)
+              + train specialized continuous input adapters, actuator residual, and output heads.
+  - `frozen`: Freeze pretrained v4 backbone weights completely (only `out_norm` + specialized
+              input adapters & output readout heads trainable).
+  - `full`:   Differential-LR full fine-tuning of the v4 backbone + specialized heads.
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import csv
+import dataclasses
+import hashlib
+import json
+import math
+import sys
+import time
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
+
+import numpy as np
+import torch
+import torch.nn as nn
+from torch import Tensor
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT / "src"))
+
+from tokamak_foundation_model.ignite.mast.v3 import benchmark_v3 as bv3
+from tokamak_foundation_model.ignite.mast.v3 import dynamics_v3 as dv3
+from tokamak_foundation_model.ignite.mast.v3 import group5_tasks as g5
+from tokamak_foundation_model.ignite.mast.v4 import dynamics_v4 as dv4
+from tokamak_foundation_model.ignite.mast import paths
+
+baselines = bv3.baselines
+harness = bv3.harness
+headroom_direct = bv3.headroom_direct
+headroom_table = bv3.headroom_table
+tasks = bv3.tasks
+
+DEFAULT_V1_SMALL_CKPT = Path(
+    "/models/intermediate/mast/v4_5ms/runs/v4_300m_discrete_matched/dynamics_step06000.pt"
+)
+DEFAULT_V4_ACT_STATS = Path("/models/intermediate/mast/v4_5ms/codecs/actuator_stats_v4.npz")
+DEFAULT_V3_ACT_STATS = Path("/models/intermediate/mast/v3_5ms/codecs/actuator_stats_v3.npz")
+CKPT_FORMAT_V4_ADAPT = "ignite_mast_v4_tokamark_adapt_v1"
+
+
+def _load_actuator_mu_sd_v4_54(path: str | Path) -> tuple[np.ndarray, np.ndarray]:
+    """Load real (54,) actuator mu/sd matching v4 pretraining; NEVER silently fall back to (0, 1)."""
+    p = Path(path)
+    if not p.is_file():
+        if DEFAULT_V4_ACT_STATS.is_file():
+            p = DEFAULT_V4_ACT_STATS
+        elif DEFAULT_V3_ACT_STATS.is_file():
+            p = DEFAULT_V3_ACT_STATS
+        else:
+            raise FileNotFoundError(
+                f"Actuator stats file missing: {path} (checked {DEFAULT_V4_ACT_STATS} and {DEFAULT_V3_ACT_STATS})"
+            )
+    if p.suffix == ".npz":
+        doc = np.load(p)
+        mu = np.asarray(doc["mu"], dtype=np.float32)[:54]
+        sd = np.asarray(doc["sd"], dtype=np.float32)[:54]
+    else:
+        mu, sd = bv3.load_actuator_mu_sd_v3(str(p))
+        mu = np.asarray(mu, dtype=np.float32)[:54]
+        sd = np.asarray(sd, dtype=np.float32)[:54]
+    if mu.shape != (54,) or sd.shape != (54,) or float(sd.max()) < 100.0:
+        raise ValueError(
+            f"Invalid actuator stats loaded from {p}: shape={mu.shape}/{sd.shape}, sd_max={float(sd.max())}"
+        )
+    sd = np.where(np.isfinite(sd) & (sd > 1e-12), sd, 1.0).astype(np.float32)
+    mu = np.where(np.isfinite(mu), mu, 0.0).astype(np.float32)
+    return mu, sd
+
+
+def _expand_acts_108_to_v4(acts_108: Tensor, target_act_dim: int) -> Tensor:
+    """Map v3 packed actuators `(B, F, 108)` (`[vals_54, mask_54]`) into v4 packed layout.
+
+    In v4 (`actuator_dim = 128`, `2 * 64`), indices `0..53` are 100% identical to v3 and
+    indices `54..63` are the 10 extra Tier-1 channels (zero-filled with validity mask = 0).
+    """
+    if acts_108.shape[-1] == target_act_dim:
+        return acts_108
+    if acts_108.shape[-1] != 108 or target_act_dim < 108 or target_act_dim % 2 != 0:
+        raise ValueError(f"Cannot map acts shape {tuple(acts_108.shape)} to target_act_dim={target_act_dim}")
+    d_raw = target_act_dim // 2
+    pad_raw = d_raw - 54
+    vals = acts_108[..., :54]
+    mask = acts_108[..., 54:]
+    zeros = acts_108.new_zeros((*acts_108.shape[:-1], pad_raw))
+    return torch.cat([vals, zeros, mask, zeros], dim=-1)
+
+
+class LoRALinearV4(bv3.LoRALinearV3):
+    """LoRA wrapper exposing `in_features` / `out_features` required by `_QKNormMHA`."""
+
+    @property
+    def in_features(self) -> int:
+        return int(self.base.in_features)
+
+    @property
+    def out_features(self) -> int:
+        return int(self.base.out_features)
+
+
+def apply_lora_to_ignite_v4(
+    model: dv4.IGNITEv4Model,
+    *,
+    rank: int = 32,
+    alpha: float = 64.0,
+    dropout: float = 0.05,
+    train_heads: bool = False,
+) -> None:
+    """Freeze base v4 weights, wrap attention/SwiGLU/act_cross linears with LoRA, keep `out_norm` trainable."""
+    for p in model.parameters():
+        p.requires_grad_(False)
+    for blk in model.blocks:
+        blk.spatial.qkv = LoRALinearV4(blk.spatial.qkv, rank=rank, alpha=alpha, dropout=dropout)  # type: ignore[assignment]
+        blk.spatial.proj = LoRALinearV4(blk.spatial.proj, rank=rank, alpha=alpha, dropout=dropout)  # type: ignore[assignment]
+        blk.temporal.qkv = LoRALinearV4(blk.temporal.qkv, rank=rank, alpha=alpha, dropout=dropout)  # type: ignore[assignment]
+        blk.temporal.proj = LoRALinearV4(blk.temporal.proj, rank=rank, alpha=alpha, dropout=dropout)  # type: ignore[assignment]
+        blk.ffn.w1 = LoRALinearV4(blk.ffn.w1, rank=rank, alpha=alpha, dropout=dropout)  # type: ignore[assignment]
+        blk.ffn.w2 = LoRALinearV4(blk.ffn.w2, rank=rank, alpha=alpha, dropout=dropout)  # type: ignore[assignment]
+        blk.ffn.w3 = LoRALinearV4(blk.ffn.w3, rank=rank, alpha=alpha, dropout=dropout)  # type: ignore[assignment]
+    if model.act_cross is not None:
+        model.act_cross.q = LoRALinearV4(model.act_cross.q, rank=rank, alpha=alpha, dropout=dropout)  # type: ignore[assignment]
+        model.act_cross.kv = LoRALinearV4(model.act_cross.kv, rank=rank, alpha=alpha, dropout=dropout)  # type: ignore[assignment]
+        model.act_cross.o = LoRALinearV4(model.act_cross.o, rank=rank, alpha=alpha, dropout=dropout)  # type: ignore[assignment]
+    for p in model.out_norm.parameters():
+        p.requires_grad_(True)
+    if train_heads:
+        for p in model.tok.heads.parameters():
+            p.requires_grad_(True)
+
+
+def freeze_ignite_v4_backbone(model: dv4.IGNITEv4Model) -> None:
+    """Freeze all pretrained v4 weights except final `out_norm`."""
+    for p in model.parameters():
+        p.requires_grad_(False)
+    for p in model.out_norm.parameters():
+        p.requires_grad_(True)
+
+
+class BenchmarkAdaptModelV4(nn.Module):
+    """Per-task adapted `IGNITEv4Model` on exact 5 ms TokaMark windows."""
+
+    def __init__(
+        self,
+        task: tasks.TaskSpec,
+        cfg: bv3.BenchmarkAdaptConfigV3,
+        *,
+        use_ema_pretrained: bool = False,
+        backbone_cfg_override: dv4.IGNITEv4Config | None = None,
+    ) -> None:
+        super().__init__()
+        if cfg.ft_mode not in ("full", "lora", "frozen"):
+            raise ValueError(f"ft_mode must be 'full', 'lora', or 'frozen', got {cfg.ft_mode!r}")
+
+        self.task = task
+        self.cfg = cfg
+        self.geom = bv3.compute_task_frame_geometry_v3(task, history_s=cfg.history_s)
+        active_mods = bv3.task_active_modalities_v3(task)
+
+        grad_ckpt_mode = "full" if bool(cfg.grad_checkpointing) else "none"
+        if backbone_cfg_override is not None:
+            sub_cfg = dataclasses.replace(
+                backbone_cfg_override,
+                dropout=float(cfg.dropout),
+                grad_ckpt_mode=grad_ckpt_mode,
+            )
+            self.backbone = dv4.IGNITEv4Model(sub_cfg)
+        elif cfg.init == "pretrained":
+            if not cfg.ckpt_path or not Path(cfg.ckpt_path).is_file():
+                raise FileNotFoundError(f"Pretrained v4 checkpoint not found: {cfg.ckpt_path}")
+            full_v4, _, _ = dv4.load_v4_checkpoint(
+                cfg.ckpt_path,
+                device="cpu",
+                dropout=float(cfg.dropout),
+                grad_ckpt_mode=grad_ckpt_mode,
+                use_ema=bool(use_ema_pretrained),
+            )
+            self.backbone = full_v4.slice_modalities(active_mods)
+            del full_v4
+        else:
+            raise ValueError("v4_tokamark_adapt requires init='pretrained' or backbone_cfg_override")
+
+        if cfg.ft_mode == "lora":
+            apply_lora_to_ignite_v4(
+                self.backbone,
+                rank=cfg.lora_rank,
+                alpha=cfg.lora_alpha,
+                dropout=cfg.lora_dropout,
+                train_heads=False,
+            )
+        elif cfg.ft_mode == "frozen":
+            freeze_ignite_v4_backbone(self.backbone)
+
+        self.sub_cfg = self.backbone.cfg
+        d_model = int(self.sub_cfg.d_model)
+
+        mu_np, sd_np = _load_actuator_mu_sd_v4_54(cfg.actuator_stats_path)
+        self.register_buffer("act_mu", torch.from_numpy(mu_np).to(torch.float32), persistent=True)
+        self.register_buffer("act_sd", torch.from_numpy(sd_np).to(torch.float32), persistent=True)
+
+        self._input_specs_by_mod: dict[str, list[tasks.SignalSpec]] = {}
+        for s in task.inputs:
+            self._input_specs_by_mod.setdefault(bv3.SIGNAL_TO_MODALITY_V3[s.name], []).append(s)
+
+        self.input_adapters = nn.ModuleDict()
+        for m_name, specs in self._input_specs_by_mod.items():
+            if m_name == "magnetics_slow":
+                self.input_adapters[m_name] = bv3._MagneticsSlow5msInputAdapter(specs, d_model)
+            elif m_name in ("dalpha", "sxr_lower", "sxr_upper"):
+                self.input_adapters[m_name] = bv3._FastTS5msInputAdapter(specs[0], self.geom.f_in, d_model)
+            elif m_name in ("mirnov_cc", "mirnov_omv"):
+                self.input_adapters[m_name] = bv3._Mirnov5msInputAdapter(specs[0], self.geom.f_in, d_model)
+            elif m_name in ("thomson_te", "thomson_ne"):
+                self.input_adapters[m_name] = bv3._Thomson5msInputAdapter(specs[0], d_model)
+            elif m_name == "efit_shape_psi":
+                self.input_adapters[m_name] = bv3._EFITShape5msInputAdapter(specs, d_model)
+            else:
+                raise ValueError(f"Unsupported input modality {m_name!r} for task {task.name}")
+
+        self.act_res_proj: nn.Linear | None = None
+        if cfg.use_act_residual and len(task.actuators) > 0:
+            self.act_res_proj = bv3._zero_linear(
+                nn.Linear(bv3._SUBFRAME_BINS_V3 * 2 * bv3._N_COMPACT_ACT, d_model)
+            )
+
+        self.output_heads = nn.ModuleDict()
+        self._output_mod_map: dict[str, str] = {}
+        self.last_valid_skip = nn.ParameterDict()
+        in_names = {s.name for s in task.inputs}
+
+        for s in task.outputs:
+            m_name = bv3.SIGNAL_TO_MODALITY_V3[s.name]
+            self._output_mod_map[s.name] = m_name
+            self.output_heads[s.name] = bv3._SignalReadoutHeadV3(
+                s, m_name, d_model, self.geom, task.n_out(s)
+            )
+            if cfg.use_last_valid_skip and (s.name in in_names and not self.geom.inverse):
+                self.last_valid_skip[s.name] = nn.Parameter(
+                    torch.ones((*s.values_shape, 1), dtype=torch.float32)
+                )
+
+    def _run_input_adapter(
+        self,
+        m_name: str,
+        inputs_phys: Mapping[str, Tensor],
+        inputs_std: Mapping[str, Tensor],
+        b: int,
+        n_frames: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> Tensor:
+        adapter = self.input_adapters[m_name]
+        if m_name in ("magnetics_slow", "efit_shape_psi"):
+            return adapter(inputs_std, b, n_frames, device, dtype)
+        sig_name = self._input_specs_by_mod[m_name][0].name
+        if m_name in ("mirnov_cc", "mirnov_omv"):
+            return adapter(inputs_phys[sig_name], n_frames=n_frames)
+        return adapter(inputs_std[sig_name], n_frames=n_frames)
+
+    def forward(
+        self,
+        inputs_phys: Mapping[str, Tensor],
+        inputs_std: Mapping[str, Tensor],
+        actuators_phys: Mapping[str, Tensor],
+        last_valid_std: Mapping[str, Tensor] | None = None,
+        *,
+        future_obs_phys: Mapping[str, Tensor] | None = None,
+        future_obs_std: Mapping[str, Tensor] | None = None,
+    ) -> dict[str, Tensor]:
+        ref = next(iter(inputs_std.values())) if inputs_std else next(iter(actuators_phys.values()))
+        b = int(ref.shape[0])
+        device = ref.device
+        emb_dtype = self.backbone.tok.modality_embed.weight.dtype
+
+        acts_108, subframe_feat = bv3.build_tokamark_actuator_tensor_v3(
+            actuators_phys,
+            self.task,
+            f_in=self.geom.f_in,
+            f_total=self.geom.f_total,
+            mu_54=self.act_mu,
+            sd_54=self.act_sd,
+            batch_size=b,
+            device=device,
+            dtype=emb_dtype,
+            return_subframe=(self.act_res_proj is not None),
+            history_s=self.geom.history_s,
+            inverse_zero_future_target=self.geom.inverse,
+        )
+        acts_v4 = _expand_acts_108_to_v4(acts_108, int(self.sub_cfg.actuator_dim))
+
+        act_res: Tensor | None = None
+        if self.act_res_proj is not None and subframe_feat is not None:
+            act_res = self.act_res_proj(subframe_feat.to(self.act_res_proj.weight.dtype)).unsqueeze(2).to(emb_dtype)
+
+        f_in = self.geom.f_in
+        f_tot = self.geom.f_total
+
+        code_part: dict[str, Tensor] = {}
+        for m in self.sub_cfg.modalities:
+            mask_ids = torch.full((b, f_tot, m.n_tok), m.mask_id, dtype=torch.long, device=device)
+            base = self.backbone.tok.code_vectors(m.name, mask_ids)
+            if m.name in self.input_adapters:
+                has_hist = any(s.name in inputs_std for s in self._input_specs_by_mod[m.name])
+                if has_hist:
+                    res_in = self._run_input_adapter(
+                        m.name, inputs_phys, inputs_std, b, f_in, device, emb_dtype
+                    )
+                    if f_in == f_tot:
+                        base = base + res_in.to(base.dtype)
+                    else:
+                        pad_t = base.new_zeros((b, f_tot - f_in, m.n_tok, self.sub_cfg.d_model))
+                        base = base + torch.cat([res_in.to(base.dtype), pad_t], dim=1)
+            if act_res is not None:
+                base = base + act_res
+            code_part[m.name] = base
+
+        h_full = self.backbone.encode(
+            code_part,
+            acts_v4,
+            device_id=0,
+            temporal_causal=True,
+        )
+        h = self.backbone.tok._strip_prefix(h_full)
+        h_out = h[:, self.geom.f_out_start : self.geom.f_out_end, :, :]
+        mod_slices = dict(
+            zip(
+                (m.name for m in self.sub_cfg.modalities),
+                self.sub_cfg.modality_token_slices(),
+            )
+        )
+
+        preds: dict[str, Tensor] = {}
+        for s in self.task.outputs:
+            m_name = self._output_mod_map[s.name]
+            lo, hi = mod_slices[m_name]
+            y = self.output_heads[s.name](h_out[:, :, lo:hi, :])
+            if last_valid_std is not None and s.name in self.last_valid_skip and s.name in last_valid_std:
+                lv = last_valid_std[s.name].float()
+                lv_clean = torch.where(torch.isfinite(lv), lv, torch.zeros_like(lv))
+                y = y + self.last_valid_skip[s.name].float().unsqueeze(0) * lv_clean.unsqueeze(-1)
+            preds[s.name] = y
+        return preds
+
+
+def _save_v4_adapt_ckpt(
+    path: Path,
+    model: BenchmarkAdaptModelV4,
+    cfg: bv3.BenchmarkAdaptConfigV3,
+    task: tasks.TaskSpec,
+    *,
+    step: int,
+    val_nrmse: float,
+) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    torch.save(
+        {
+            "format": CKPT_FORMAT_V4_ADAPT,
+            "state": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+            "cfg": asdict(cfg),
+            "backbone_cfg": model.sub_cfg.to_dict(),
+            "task": task.name,
+            "step": int(step),
+            "val_nrmse": float(val_nrmse),
+        },
+        tmp,
+    )
+    tmp.replace(path)
+    return path
+
+
+def load_v4_adapt_model(
+    task: tasks.TaskSpec,
+    ckpt_path: Path | str,
+    device: str | torch.device = "cpu",
+) -> tuple[BenchmarkAdaptModelV4, bv3.BenchmarkAdaptConfigV3, dict[str, Any]]:
+    saved = torch.load(Path(ckpt_path), map_location="cpu", weights_only=False)
+    if saved.get("format") != CKPT_FORMAT_V4_ADAPT:
+        raise ValueError(f"Expected format {CKPT_FORMAT_V4_ADAPT!r}, got {saved.get('format')!r}")
+    cfg = bv3.BenchmarkAdaptConfigV3(**saved["cfg"])
+    bcfg = dv4.IGNITEv4Config.from_dict(saved["backbone_cfg"])
+    model = BenchmarkAdaptModelV4(task, cfg, backbone_cfg_override=bcfg)
+    model.load_state_dict(saved["state"], strict=True)
+    return model.to(device).eval(), cfg, saved
+
+
+def train_adapt_v4(
+    task_name: str,
+    cfg: bv3.BenchmarkAdaptConfigV3,
+    out_dir: Path | str,
+    *,
+    device: str | torch.device = "cuda:0",
+    num_workers: int = 8,
+    use_ema_pretrained: bool = False,
+    force: bool = False,
+) -> Path:
+    out_path = paths.prepare_write_root(Path(out_dir))
+    best_path = out_path / "best.pt"
+    last_path = out_path / "last.pt"
+    if best_path.exists() and not force:
+        raise FileExistsError(f"{best_path} exists; pass --force 1 to overwrite")
+
+    task = bv3.load_benchmark_task_v3(task_name)
+    dev = torch.device(device)
+    dv3.save_json_atomic(
+        {"task": task.name, "cfg": asdict(cfg), "format": CKPT_FORMAT_V4_ADAPT},
+        out_path / "config.json",
+        indent=2,
+    )
+    torch.manual_seed(cfg.seed)
+    np.random.seed(cfg.seed)
+
+    model = BenchmarkAdaptModelV4(task, cfg, use_ema_pretrained=use_ema_pretrained).to(dev)
+    n_tot = sum(p.numel() for p in model.parameters()) / 1e6
+    n_tr = sum(p.numel() for p in model.parameters() if p.requires_grad) / 1e6
+    print(
+        f"[v4_adapt] {task.name} ft_mode={cfg.ft_mode} total={n_tot:.1f}M trainable={n_tr:.2f}M "
+        f"max_steps={cfg.max_steps} bs={cfg.batch_size}x{cfg.accum_steps} "
+        f"bb_lr={cfg.backbone_lr:.1e} hd_lr={cfg.head_lr:.1e} loss={cfg.loss_type}",
+        flush=True,
+    )
+
+    ema = copy.deepcopy(model).eval().requires_grad_(False)
+    opt = bv3._build_adapt_optimizer(model, cfg)  # type: ignore[arg-type]
+    params = [p for p in model.parameters() if p.requires_grad]
+    accum_steps = max(1, int(cfg.accum_steps))
+    loss_type = str(cfg.loss_type or "smooth_nrmse")
+
+    log_path = out_path / "train_log.csv"
+    with log_path.open("w", newline="", encoding="utf-8") as f:
+        csv.writer(f).writerow(["step", "train_loss", "val_nrmse", "seconds"])
+
+    def _validate(step_idx: int) -> float:
+        bv3.validate_split_hygiene_v3("val_select", role="select")
+        val_shots = bv3._evenly_spaced_shots(tasks.split_shots("val_select"), int(cfg.val_shots))
+        pred = bv3._blind_to_targets_any(bv3.make_adapt_predict_fn_v3(ema, task, dev))  # type: ignore[arg-type]
+        res = harness.score(
+            task,
+            pred,
+            out_path / "val" / f"step_{step_idx:06d}",
+            split="val_select",
+            shots=val_shots,
+            history_s=cfg.history_s if not task.markovian else None,
+            num_workers=num_workers,
+            batch_size=max(128, cfg.batch_size),
+        )
+        return float(res.task_nrmse)
+
+    stream = bv3._iter_train_batches_endless(task, cfg, num_workers=num_workers)
+    started = time.monotonic()
+    best_nrmse = math.inf
+    win_loss, win_n = 0.0, 0
+
+    for step in range(1, int(cfg.max_steps) + 1):
+        mult = bv3._adapt_lr_mult(step - 1, cfg)
+        for pg in opt.param_groups:
+            pg["lr"] = pg["base_lr"] * mult
+
+        opt.zero_grad(set_to_none=True)
+        step_loss = 0.0
+        finite = True
+        for _ in range(accum_steps):
+            batch = next(stream)
+            in_phys, in_std, act_phys, lv_std, tgt_std, fut_phys, fut_std = bv3._batch_to_tensors_v3(
+                batch, task, dev, include_targets=True
+            )
+            model.train()
+            with torch.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=(dev.type == "cuda")):
+                pred_std = model(
+                    in_phys, in_std, act_phys, lv_std,
+                    future_obs_phys=fut_phys, future_obs_std=fut_std,
+                )
+            if loss_type == "smooth_nrmse":
+                loss = bv3.masked_smooth_nrmse(pred_std, tgt_std, huber_delta=float(cfg.huber_delta))
+            else:
+                loss = headroom_direct.masked_mse(pred_std, tgt_std)
+            lv = float(loss.detach())
+            if not math.isfinite(lv):
+                finite = False
+            else:
+                (loss / float(accum_steps)).backward()
+                step_loss += lv / float(accum_steps)
+
+        if finite:
+            gn = float(torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip))
+            if math.isfinite(gn):
+                opt.step()
+                win_loss += step_loss
+                win_n += 1
+            else:
+                opt.zero_grad(set_to_none=True)
+        else:
+            opt.zero_grad(set_to_none=True)
+
+        bv3._update_ema(ema, model, min(cfg.ema_decay, (1 + step) / (10 + step)))
+
+        if step == 1 or step % 200 == 0:
+            elapsed_s = max(time.monotonic() - started, 1e-6)
+            print(
+                f"[v4_adapt] {task.name} ({cfg.ft_mode}) step={step}/{cfg.max_steps} "
+                f"loss={win_loss / max(win_n, 1):.5f} lr={opt.param_groups[0]['lr']:.2e} "
+                f"({step / elapsed_s:.2f} step/s, elapsed={elapsed_s:.1f}s)",
+                flush=True,
+            )
+
+        if (cfg.val_every > 0 and step % cfg.val_every == 0) or step == cfg.max_steps:
+            val_nrmse = _validate(step)
+            elapsed_s = time.monotonic() - started
+            with log_path.open("a", newline="", encoding="utf-8") as f:
+                csv.writer(f).writerow([step, win_loss / max(win_n, 1), val_nrmse, f"{elapsed_s:.1f}"])
+            _save_v4_adapt_ckpt(last_path, ema, cfg, task, step=step, val_nrmse=val_nrmse)
+            improved = math.isfinite(val_nrmse) and val_nrmse < best_nrmse
+            if improved:
+                best_nrmse = val_nrmse
+                _save_v4_adapt_ckpt(best_path, ema, cfg, task, step=step, val_nrmse=val_nrmse)
+            print(
+                f"[v4_adapt] {task.name} ({cfg.ft_mode}) VAL step={step}/{cfg.max_steps} "
+                f"val_select_nrmse={val_nrmse:.4f} best={best_nrmse:.4f}"
+                f"{' *BEST*' if improved else ''} (elapsed={elapsed_s:.1f}s)",
+                flush=True,
+            )
+            win_loss, win_n = 0.0, 0
+
+    return best_path
+
+
+def eval_adapt_v4(
+    task_name: str,
+    ckpt_path: Path | str,
+    out_dir: Path | str,
+    *,
+    split: str = "val_report",
+    allow_sealed_test: bool = False,
+    device: str | torch.device = "cuda:0",
+    num_workers: int = 8,
+    batch_size: int = 128,
+) -> dict[str, Any]:
+    task = bv3.load_benchmark_task_v3(task_name)
+    dev = torch.device(device)
+    model, cfg, saved = load_v4_adapt_model(task, ckpt_path, dev)
+    mode_tag = f"v4_adapt_{cfg.ft_mode}"
+    bv3.check_sealed_test_guard(
+        split,
+        task_name=task.name,
+        mode=mode_tag,
+        allow_sealed_test=allow_sealed_test,
+    )
+    out_path = paths.prepare_write_root(Path(out_dir))
+    shots = tasks.split_shots(split)
+    pred_fn = bv3._blind_to_targets_any(bv3.make_adapt_predict_fn_v3(model, task, dev))  # type: ignore[arg-type]
+
+    res = harness.score(
+        task,
+        pred_fn,
+        out_path / f"eval_{split}",
+        split=split,
+        shots=shots,
+        history_s=cfg.history_s if not task.markovian else None,
+        num_workers=min(int(num_workers), max(1, len(shots))),
+        batch_size=int(batch_size),
+    )
+    per_shot_vals = res.per_shot["NRMSE"].dropna().to_numpy(dtype=np.float64)
+    ci_lo, ci_hi = headroom_table.bootstrap_ci(per_shot_vals)
+    record = {
+        "task": task.name,
+        "split": split,
+        "mode": mode_tag,
+        "ckpt_path": str(ckpt_path),
+        "pretrained_ckpt": str(cfg.ckpt_path),
+        "step": int(saved["step"]),
+        "val_select_nrmse": float(saved["val_nrmse"]),
+        "nrmse": float(res.task_nrmse),
+        "ci_lo": float(ci_lo),
+        "ci_hi": float(ci_hi),
+        "n_shots": int(len(res.per_shot)),
+        "n_windows": int(res.n_windows),
+        "per_signal": [
+            {"feature_name": str(r.feature_name), "nrmse": float(r.NRMSE)}
+            for r in res.per_signal.itertuples(index=False)
+        ],
+    }
+    dv3.save_json_atomic(record, out_path / "score.json", indent=2)
+    print(
+        f"[v4_adapt_eval] {task.name} ({cfg.ft_mode}, {split}): "
+        f"NRMSE={record['nrmse']:.4f} [{record['ci_lo']:.4f}, {record['ci_hi']:.4f}] "
+        f"(shots={record['n_shots']}, windows={record['n_windows']})",
+        flush=True,
+    )
+    return record
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="TokaMark Adaptation for IGNITE-MAST-v1-Small (v4 backbone)")
+    p.add_argument("--mode", choices=["train", "eval", "train_and_eval"], required=True)
+    p.add_argument("--task", required=True)
+    p.add_argument("--ckpt", default=str(DEFAULT_V1_SMALL_CKPT), help="Pretrained v4 checkpoint (for train)")
+    p.add_argument("--adapt_ckpt", default="", help="Trained adapt best.pt (for eval)")
+    p.add_argument("--out_dir", required=True)
+    p.add_argument("--ft_mode", choices=["lora", "frozen", "full"], default="lora")
+    p.add_argument("--lora_rank", type=int, default=32)
+    p.add_argument("--lora_alpha", type=float, default=64.0)
+    p.add_argument("--lora_dropout", type=float, default=0.05)
+    p.add_argument("--dropout", type=float, default=0.05)
+    p.add_argument("--history_s", type=float, default=-1.0, help="<=0 means None (task default)")
+    p.add_argument("--max_steps", type=int, default=6000)
+    p.add_argument("--warmup_steps", type=int, default=300)
+    p.add_argument("--batch_size", type=int, default=64)
+    p.add_argument("--accum_steps", type=int, default=1)
+    p.add_argument("--backbone_lr", type=float, default=3e-4)
+    p.add_argument("--head_lr", type=float, default=1e-3)
+    p.add_argument("--loss_type", choices=["smooth_nrmse", "mse"], default="smooth_nrmse")
+    p.add_argument("--huber_delta", type=float, default=4.0)
+    p.add_argument("--val_every", type=int, default=1000)
+    p.add_argument("--val_shots", type=int, default=100)
+    p.add_argument("--eval_split", default="val_report")
+    p.add_argument("--allow_sealed_test", action="store_true")
+    p.add_argument("--eval_batch_size", type=int, default=128)
+    p.add_argument("--grad_checkpointing", type=int, default=0)
+    p.add_argument("--use_ema_pretrained", type=int, default=0)
+    p.add_argument("--actuator_stats_path", default=str(DEFAULT_V4_ACT_STATS))
+    p.add_argument("--device", default="cuda:0")
+    p.add_argument("--num_workers", type=int, default=6)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--force", type=int, default=0)
+    args = p.parse_args(argv)
+
+    cfg = bv3.BenchmarkAdaptConfigV3(
+        init="pretrained",
+        ckpt_path=str(args.ckpt),
+        actuator_stats_path=str(args.actuator_stats_path),
+        ft_mode=str(args.ft_mode),
+        readout_mode="hybrid",
+        lora_rank=int(args.lora_rank),
+        lora_alpha=float(args.lora_alpha),
+        lora_dropout=float(args.lora_dropout),
+        dropout=float(args.dropout),
+        history_s=(None if float(args.history_s) <= 0.0 else float(args.history_s)),
+        max_steps=int(args.max_steps),
+        warmup_steps=int(args.warmup_steps),
+        batch_size=int(args.batch_size),
+        accum_steps=int(args.accum_steps),
+        backbone_lr=float(args.backbone_lr),
+        head_lr=float(args.head_lr),
+        loss_type=str(args.loss_type),
+        huber_delta=float(args.huber_delta),
+        val_every=int(args.val_every),
+        val_shots=int(args.val_shots),
+        grad_checkpointing=bool(args.grad_checkpointing),
+        use_compile=False,
+        seed=int(args.seed),
+    )
+
+    if args.mode in ("train", "train_and_eval"):
+        best_p = train_adapt_v4(
+            args.task,
+            cfg,
+            args.out_dir,
+            device=args.device,
+            num_workers=int(args.num_workers),
+            use_ema_pretrained=bool(args.use_ema_pretrained),
+            force=bool(args.force),
+        )
+        if args.mode == "train_and_eval":
+            eval_adapt_v4(
+                args.task,
+                best_p,
+                Path(args.out_dir) / f"eval_{args.eval_split}",
+                split=args.eval_split,
+                allow_sealed_test=bool(args.allow_sealed_test),
+                device=args.device,
+                num_workers=int(args.num_workers),
+                batch_size=int(args.eval_batch_size),
+            )
+    else:
+        ckpt = Path(args.adapt_ckpt) if args.adapt_ckpt else (Path(args.out_dir) / "best.pt")
+        eval_adapt_v4(
+            args.task,
+            ckpt,
+            Path(args.out_dir) / f"eval_{args.eval_split}",
+            split=args.eval_split,
+            allow_sealed_test=bool(args.allow_sealed_test),
+            device=args.device,
+            num_workers=int(args.num_workers),
+            batch_size=int(args.eval_batch_size),
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

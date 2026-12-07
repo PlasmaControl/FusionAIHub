@@ -80,9 +80,7 @@ with warnings.catch_warnings():
     from tokamak_foundation_model.ignite.mast.v4 import actuators_v4, timebase_v4
 
 # Default SimulatorBench prototype solver location
-DEFAULT_SIMBENCH_PROTO_DIR: Path = Path(
-    "/home/nvidia/.gemini/antigravity-cli/brain/bcc5b624-1414-44f9-8e5b-a8f02bc8f385/scratch/simulatorbench_proto"
-)
+DEFAULT_SIMBENCH_PROTO_DIR: Path = Path(__file__).resolve().parent  # holds mast_gs_reconstructor.py (vendored 2026-12-07 from agy scratch)
 DEFAULT_FAIRMAST_GEOM_ZARR: Path = timebase_v4.LEVEL2_DEFAULT / "24649.zarr"
 DEFAULT_SEALED_TEST_LOG: Path = timebase_v4.DEFAULT_V4_ROOT / "eval" / "SEALED_TEST_DONE.json"
 

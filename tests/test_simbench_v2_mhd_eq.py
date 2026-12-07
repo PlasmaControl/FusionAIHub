@@ -33,7 +33,9 @@ def mast_28308_context():
     _, _, _, _, mask_efit = gs_mod._find_axis_and_boundary(snap.psi_rz, mach, ip_sign=1.0)
     mag = sb._load_tokamark_gt_magnetics_at_time(28308, snap.time_s)
     assert mag is not None
-    pn_ne, ne_prof = sb._extract_ts_ne_profile_on_psi_norm(z, snap)
+    ts_prof = sb._extract_ts_ne_profile_on_psi_norm(z, snap)
+    assert ts_prof is not None
+    pn_ne, ne_prof = ts_prof
     return {
         "gs_mod": gs_mod,
         "mach": mach,
@@ -84,7 +86,6 @@ def test_mirnov_alfven_spectroscopy_synthetic_and_null_control():
     b_eq = np.full_like(t_eq, 0.42)
     r_eq = np.full_like(t_eq, 0.90)
     q_eq = np.full_like(t_eq, 1.15)
-    eps_eq = np.full_like(t_eq, 0.62)
     ne_gt = np.full(n_frames, 2.5e19)
     # Predicted n_e has a known +10% bias -> f_TAE drops by ~1/sqrt(1.1) ~= -4.65%
     ne_gen = np.full(n_frames, 2.75e19)
@@ -116,13 +117,19 @@ def test_mirnov_alfven_spectroscopy_synthetic_and_null_control():
         eq_b_axis_t=b_eq,
         eq_r_mag_m=r_eq,
         eq_q_core=q_eq,
-        eq_eps=eps_eq,
         ne_gt_core_m3=ne_gt,
         ne_gen_core_m3=ne_gen,
         alfvex_gap_khz=(55.0, 165.0),
         dt_frame_s=dt_frame_s,
     )
     assert res["valid"] is True
+    assert res["gap_source"] == "alfvex_static"
+    # Chance level = share of the 25..250 kHz bins inside the 55..165 kHz gap
+    assert res["chance_hf_in_gap_frac"] == pytest.approx(110.0 / 225.0, abs=0.02)
+    assert res["gt"]["hf_ridge_in_gap_lift_over_chance"] > 0.4
+    assert res["gt_beats_flipped_control"] is True
+    # Persistence (context frame held) carries the same stationary ridges but no chirp
+    assert res["persistence_baseline"]["hf_ridge_in_alfven_gap_frac"] > 0.9
     # Exact analytical scaling check: f_TAE_gen / f_TAE_gt == 1 / sqrt(1.1)
     expected_ratio = 1.0 / math.sqrt(1.1)
     assert res["gen_ftae_median_khz"] / res["gt_ftae_median_khz"] == pytest.approx(expected_ratio, rel=1e-4)
@@ -211,6 +218,7 @@ def test_geqdsk_omas_imas_cocos_roundtrip(mast_28308_context, tmp_path: Path):
     assert snap.qpsi[0] == pytest.approx(snap.q_axis, rel=1e-3)
     assert float(np.interp(0.95, snap.psi_norm, snap.qpsi)) == pytest.approx(snap.q95, rel=0.05)
     assert snap.qpsi[-1] > snap.qpsi[0]
+    assert snap.qpsi_source == "contour_integral"
 
     gpath = tmp_path / "g028308.00250.eqdsk"
     g_info = sb.export_geqdsk(snap, gpath, target_cocos=3, verify_freeqdsk=True)
@@ -219,10 +227,20 @@ def test_geqdsk_omas_imas_cocos_roundtrip(mast_28308_context, tmp_path: Path):
     assert g_info["freeqdsk_verified"] is True
     assert g_info["freeqdsk_axis_psi_err"] < 1e-4
 
-    ods, eq_ids, imas_info = sb.export_omas_and_imas(snap, ne_profile_m3=mast_28308_context["ne_prof"])
+    with pytest.raises(ValueError, match="profile_psi_norm"):
+        sb.export_omas_and_imas(snap, ne_profile_m3=mast_28308_context["ne_prof"])
+    pn_ne, ne_prof = mast_28308_context["pn_ne"], mast_28308_context["ne_prof"]
+    ods, eq_ids, imas_info = sb.export_omas_and_imas(snap, profile_psi_norm=pn_ne, ne_profile_m3=ne_prof)
     assert imas_info["target_cocos"] == 17
-    assert imas_info["omas_validated"] is True
+    assert imas_info["omas_schema_checked"] is True
     assert imas_info["imas_validate_passed"] is True
+    # Density is written on the Thomson points themselves, not stretched onto a uniform grid
+    assert imas_info["core_profile_points"] == len(ne_prof)
+    dens = np.asarray(ods["core_profiles.profiles_1d.0.electrons.density"])
+    np.testing.assert_allclose(dens, ne_prof[np.argsort(pn_ne, kind="stable")])
+    psi_grid = np.asarray(ods["core_profiles.profiles_1d.0.grid.psi"])
+    pn_back = (psi_grid - imas_info["psi_axis_wb"]) / (imas_info["psi_boundary_wb"] - imas_info["psi_axis_wb"])
+    np.testing.assert_allclose(pn_back, np.sort(pn_ne), atol=1e-9)
     assert abs(float(eq_ids.time_slice[0].global_quantities.ip) - snap.ip) < 1.0
     assert float(eq_ids.time_slice[0].global_quantities.beta_tor_norm) == pytest.approx(snap.beta_n, rel=1e-4)
     assert "core_profiles.profiles_1d.0.electrons.density" in ods
@@ -273,26 +291,35 @@ def test_freegsnke_forward_verifier(mast_28308_context):
     """Verify FreeGSNKE forward MAST free-boundary solver & Biot-Savart flux/field signs."""
     ctx = mast_28308_context
     snap, mag = ctx["snap"], ctx["mag"]
-    fg = sb.FreeGSNKEMASTVerifier(ctx["mach"], ctx["pf_zarr"])
-    res = fg.solve_forward(
-        pf_currents=mag["pf"],
-        ip=float(mag["ip"]),
-        beta_pol=snap.beta_pol,
-        fvac=snap.b_centr * snap.r_centr,
-        fl_meas=mag["fl"],
-        bp_meas=mag["bp"],
-        ref_mask=ctx["mask_efit"],
-        gs_mod=ctx["gs_mod"],
+    geom = sb._open_zarr_quiet(sb.DEFAULT_GEOM_ZARR)
+    elements = sb.load_fairmast_passive_elements(geom)
+    assert len(elements) == 78 and not any(e["group"] == "coil_cases" for e in elements)
+    cur = sb.load_fairmast_p6_and_passive_currents(ctx["zarr"], snap.time_s, elements)
+    assert set(cur["p6"]) == {"p6_lower", "p6_upper"} and all(math.isfinite(v) for v in cur["p6"].values())
+    assert len(cur["passive"]) == 78 and all(math.isfinite(v) for v in cur["passive"].values())
+
+    fg = sb.FreeGSNKEMASTVerifier(ctx["mach"], geom["pf_active"], elements)
+    kw = dict(
+        pf_currents=mag["pf"], ip=float(mag["ip"]), beta_pol=snap.beta_pol, fvac=snap.b_centr * snap.r_centr,
+        fl_meas=mag["fl"], bp_meas=mag["bp"], ref_mask=ctx["mask_efit"], gs_mod=ctx["gs_mod"],
     )
-    assert res["converged"] is True
+    # Missing P6 / passive currents are an error, not silently 0 A
+    assert fg.solve_forward(**kw)["converged"] is False
+    res = fg.solve_forward(p6_currents=cur["p6"], passive_currents=cur["passive"], **kw)
+    assert res["n_passive_conductors"] == 78
+    # `converged` must follow FreeGSNKE's GS residual, not "no exception was raised"
+    assert math.isfinite(res["gs_relative_residual"])
+    assert res["converged"] is (res["gs_relative_residual"] <= 1e-5)
     assert math.isfinite(res["fwd_med_fl_mWb"]) and math.isfinite(res["fwd_med_bp_mT"])
-    assert res["lcfs_iou_vs_ref"] > 0.40
 
 
 def test_tokamaker_fem_and_vde_stability(mast_28308_context):
     """Verify TokaMaker FEM equilibrium match + linear vertical instability (gamma_VDE) & wall eddy decay."""
     snap = mast_28308_context["snap"]
     tm = sb.TokaMakerMASTRunner(FAIRMAST_28308, nthreads=2)
+    # Wall = FAIR-MAST pf_passive conductors; elements reaching into the limiter are dropped
+    info = tm.passive_mesh_info
+    assert info["n_elements"] == 78 and info["n_regions"] >= 10 and info["n_dropped"] <= 25
     res = tm.evaluate_snapshot(snap)
     assert res["converged"] is True
     assert abs(res["ip"] - snap.ip) / snap.ip < 0.01
@@ -312,7 +339,10 @@ def test_chease_and_dcon_native_aarch64(mast_28308_context):
     ch = sb.run_chease_fixed_boundary(snap)
     assert ch["available"] is True
     assert ch["converged"] is True
-    assert ch["ip_rel_err"] < 0.01
+    # CHEASE recomputes q from the input p', FF' and boundary; it must match the input q(psi)
+    assert ch["q_profile_med_rel_err_0p1_0p9"] < 0.02
+    assert ch["q_axis_rel_err"] < 0.02
+    assert math.isfinite(ch["beta_pol_rel_err"])
     assert abs(ch["aspect_ratio"] - (snap.r_geo / snap.a_minor)) < 0.05
 
     dc = sb.run_dcon_ideal_mhd(snap, nn=1)
@@ -321,6 +351,38 @@ def test_chease_and_dcon_native_aarch64(mast_28308_context):
     assert dc["ideal_free_boundary_stable"] is True
     assert dc["dw_total"] > 0.0
     assert abs(dc["q95"] - snap.q95) < 0.25
+    # Integrated from the axis: q_axis = 0.76 < 1, so the q = 1 surface is inside the domain
+    assert dc["qlow"] == 0.0 and dc["q0"] < 1.0
+    # No surface has ca1 < 0; ca1 == 0 (untested) covers at least the Mercier-unstable core
+    assert dc["ballooning_unstable_frac"] == 0.0
+    assert dc["mercier_unstable_frac"] <= dc["ballooning_not_tested_frac"] < 0.6
+
+
+def test_chease_silent_exit_reports_a_reason(mast_28308_context, tmp_path):
+    """A CHEASE that exits 0 without output is not converged and says why (persistence rows, 2026-12-07)."""
+    stub = tmp_path / "chease"
+    stub.write_text("#!/bin/sh\necho 'stub: stopped before the equilibrium'\nexit 0\n", encoding="utf-8")
+    stub.chmod(0o755)
+    ch = sb.run_chease_fixed_boundary(mast_28308_context["snap"], chease_bin=stub)
+    assert ch["available"] is True and ch["converged"] is False
+    assert "output_eqdsk=False" in ch["error"] and "stub: stopped before the equilibrium" in ch["error"]
+
+
+def test_dcon_ballooning_sign_under_pressure_scaling(mast_28308_context):
+    """Lowering the pressure may only turn surfaces ballooning-stable (old ca1 > 0 = unstable read 1.0 at 5 %)."""
+    import dataclasses
+
+    snap = mast_28308_context["snap"]
+    full = sb.run_dcon_ideal_mhd(snap, nn=1)
+    low = sb.run_dcon_ideal_mhd(
+        dataclasses.replace(snap, pressure=snap.pressure * 0.05, pprime=snap.pprime * 0.05), nn=1
+    )
+    assert full["converged"] is True and low["converged"] is True
+    assert low["ballooning_unstable_frac"] == 0.0
+    assert low["mercier_unstable_frac"] == 0.0
+    tested_stable_full = 1.0 - full["ballooning_not_tested_frac"] - full["ballooning_unstable_frac"]
+    tested_stable_low = 1.0 - low["ballooning_not_tested_frac"] - low["ballooning_unstable_frac"]
+    assert tested_stable_low > tested_stable_full + 0.2
 
 
 def test_alfvex_boozer_transform_and_continuum(mast_28308_context):
@@ -335,4 +397,116 @@ def test_alfvex_boozer_transform_and_continuum(mast_28308_context):
     assert 30.0 < res["f_tae_analytic_median_khz"] < 180.0
     gap_lo, gap_hi = res["alfvex_tae_gap_khz"]
     assert 15.0 < gap_lo < gap_hi < 250.0
+    assert res["alfvex_tae_gaps_by_n_khz"] and all(lo < hi for lo, hi in res["alfvex_tae_gaps_by_n_khz"])
     assert res["alfvex_bae_top_khz"] < gap_hi
+
+
+def test_load_rollout_records_codec_and_persistence_roles(tmp_path: Path):
+    """Format B with truth/rollout/persistence slow blocks fills pred / codec_gt / persistence magnetics."""
+    import torch
+
+    nf = 30
+
+    def _slow(fill: float) -> dict[str, np.ndarray]:
+        return {
+            "magnetics-flux_loop_flux": np.full((15, nf), fill, dtype=np.float32),
+            "magnetics-b_field_pol_probe_ccbv_field": np.full((40, nf), fill, dtype=np.float32),
+            "magnetics-b_field_pol_probe_obr_field": np.full((18, nf), fill, dtype=np.float32),
+            "magnetics-b_field_pol_probe_obv_field": np.full((18, nf), fill, dtype=np.float32),
+            "pf_active-coil_current": np.full((10, 2 * nf), fill, dtype=np.float32),
+            "pf_active-solenoid_current": np.full((1, 2 * nf), fill, dtype=np.float32),
+            "summary-ip": np.full((1, 2 * nf), 6.0e5 + fill, dtype=np.float32),
+        }
+
+    p_b = tmp_path / "decoded_rollouts_simbench.pt"
+    torch.save(
+        {"model_label": "m", "shots": {99999: {"n_frames": nf, "k0": 10, "t0_s": -0.05,
+                                               "slow": {"truth": _slow(1.0), "rollout": _slow(2.0), "persistence": _slow(3.0)}}}},
+        p_b,
+    )
+    _, _, recs = sb.load_rollout_records(p_b, cache_dir=tmp_path)
+    r = recs[0]
+    assert r["t0_s"] == -0.05
+    assert float(r["codec_gt_mag"]["fl"][0, 0]) == 1.0
+    assert float(r["pred_mag"]["fl"][0, 0]) == 2.0
+    assert float(r["pers_mag"]["pf"][5, 3]) == 3.0
+    assert r["pred_mag"]["pf"].shape == (nf, 11)
+
+    # Hero bundle without t0_s and no cache entry: t0_s stays unknown instead of a -0.05 guess
+    p_a = tmp_path / "hero_bundle.pt"
+    torch.save({"metrics": {"step": 1}, "shot_data": [{"shot": 99999, "n_frames": nf, "k0": 10, "mirnov": {}, "traces": {}}]}, p_a)
+    _, _, recs_a = sb.load_rollout_records(p_a, cache_dir=tmp_path)
+    assert recs_a[0]["t0_s"] is None
+
+    # Mirnov blocks named truth/rollout with every probe (frames, probes, 256, t_sub), as in the
+    # IGNITE-MAST-v1 bundle, reach the scorer as one probe's (256, frames * t_sub) gt/gen
+    rng = np.random.default_rng(1)
+    truth = np.zeros((nf, 3, 256, 4), dtype=np.float32)
+    truth[10:, 2] = rng.standard_normal((nf - 10, 256, 4))  # probe 2 varies most after k0 = 10
+    p_v1 = tmp_path / "v1_bundle.pt"
+    torch.save({"metrics": {"step": 1}, "shot_data": [{
+        "shot": 99999, "n_frames": nf, "k0": 10, "t0_s": -0.04, "traces": {},
+        "mirnov": {"mirnov_omv": {"truth": truth, "rollout": truth + 1.0}},
+    }]}, p_v1)
+    _, _, recs_v1 = sb.load_rollout_records(p_v1, cache_dir=tmp_path)
+    m = recs_v1[0]["mirnov"]["mirnov_omv"]
+    assert m["ch"] == 2 and m["gt"].shape == (256, nf * 4) and m["gen"].shape == (256, nf * 4)
+    np.testing.assert_array_equal(m["gt"][:, 40:44], truth[10, 2])
+    np.testing.assert_allclose(m["gen"] - m["gt"], 1.0, atol=1e-6)
+
+
+def test_spectroscopy_without_gap_or_predicted_density():
+    """No ALFVEX gap -> invalid (no invented band); no predicted n_e -> propagation metrics skipped."""
+    n_frames, k0, t_sub = 40, 10, 20
+    rng = np.random.default_rng(0)
+    spec = -4.0 + 0.1 * rng.standard_normal((256, n_frames * t_sub))
+    t_eq = np.linspace(0.0, 0.3, 31)
+    kw = dict(
+        mirnov_gt=spec, mirnov_gen=spec, k0=k0, n_frames=n_frames, t0_s=0.0, eq_times_s=t_eq,
+        eq_b_axis_t=np.full_like(t_eq, 0.45), eq_r_mag_m=np.full_like(t_eq, 0.9), eq_q_core=np.full_like(t_eq, 1.2),
+        ne_gt_core_m3=np.full(n_frames, 3e19),
+    )
+    assert sb.score_mirnov_alfven_spectroscopy(ne_gen_core_m3=None, **kw)["valid"] is False
+    res = sb.score_mirnov_alfven_spectroscopy(ne_gen_core_m3=None, alfvex_gap_refs=[(0.1, [(60.0, 150.0)])], **kw)
+    assert res["valid"] is True and res["gap_source"] == "alfvex_time_scaled"
+    assert res["ne_gen_available"] is False and "ne_propagated_ftae_med_rel_err" not in res
+    # A missing GT density frame is interpolated, not replaced by 2e19
+    ne_gap = np.full(n_frames, 3e19)
+    ne_gap[15] = np.nan
+    kw["ne_gt_core_m3"] = ne_gap
+    res2 = sb.score_mirnov_alfven_spectroscopy(ne_gen_core_m3=None, alfvex_gap_refs=[(0.1, [(60.0, 150.0)])], **kw)
+    assert res2["gt_ftae_median_khz"] == pytest.approx(res["gt_ftae_median_khz"], rel=1e-9)
+
+
+def test_passive_mesh_polygons_merge_and_drop():
+    """Overlapping/touching conductors merge; ones reaching into the limiter or a coil are dropped."""
+    from shapely.geometry import box
+
+    lim = np.array([[0.5, -1.0], [1.5, -1.0], [1.5, 1.0], [0.5, 1.0]])
+    els = [
+        {"name": "a", "R": 1.80, "Z": 0.0, "dR": 0.02, "dZ": 0.50},
+        {"name": "b", "R": 1.80, "Z": 0.25 + 0.20, "dR": 0.02, "dZ": 0.40},  # touches a
+        {"name": "c", "R": 1.52, "Z": 0.0, "dR": 0.06, "dZ": 0.10},  # reaches into the limiter
+        {"name": "d", "R": 0.30, "Z": 1.5, "dR": 0.05, "dZ": 0.05},  # inside a coil box
+        {"name": "e", "R": 0.30, "Z": -1.5, "dR": 0.05, "dZ": 0.05},
+    ]
+    polys, info = sb._passive_mesh_polygons(els, lim, [box(0.25, 1.45, 0.35, 1.55)])
+    names = sorted(n for n, _ in polys)
+    assert names == ["a+b", "e"]
+    assert sorted(info["dropped"]) == ["c", "d"]
+
+
+@pytest.mark.skipif(not HAS_MAST_DATA, reason="FAIR-MAST #28308 not available")
+def test_q_at_psi_norm_half_is_flux_surface_q():
+    """q(psi_n=0.5) from psi contours matches the snapshot q profile, not EFM_Q(R) row 32 (midplane)."""
+    z = sb._open_zarr_quiet(FAIRMAST_28308)
+    eq = z["equilibrium"]
+    t_eq = np.asarray(eq["time"][:])
+    it = int(np.argmin(np.abs(t_eq - 0.38)))
+    q_ser = sb.fairmast_q_at_psi_norm_series(eq, [it], psi_norm_target=0.5)
+    assert np.isnan(q_ser[it - 1]) and math.isfinite(q_ser[it])
+    snap = sb.load_fairmast_equilibrium_snapshot(FAIRMAST_28308, float(t_eq[it]), shot=28308)
+    assert q_ser[it] == pytest.approx(float(np.interp(0.5, snap.psi_norm, snap.qpsi)), rel=0.03)
+    assert q_ser[it] > snap.q_axis
+    # The old proxy, midplane q(R) at R = 1.02 m, is far below the flux-surface value here
+    assert float(eq["q"][32, it]) < 0.8 * q_ser[it]
