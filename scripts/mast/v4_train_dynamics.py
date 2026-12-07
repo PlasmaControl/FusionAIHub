@@ -89,6 +89,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--beta2", type=float, default=0.95)
     p.add_argument("--weight_decay", type=float, default=0.05, help="Muon decoupled weight decay")
     p.add_argument("--adamw_weight_decay", type=float, default=0.01)
+    p.add_argument(
+        "--head_weight_decay_json",
+        default="",
+        help="Optional JSON dict of per-modality decoupled WD applied to tok.heads.<m>.weight right after optimizer.step(), e.g. '{\"dalpha\":0.5,\"hxr_disruption\":0.5}'",
+    )
     p.add_argument("--muon_momentum", type=float, default=0.95)
     p.add_argument("--muon_ns_steps", type=int, default=5)
     p.add_argument("--grad_clip", type=float, default=1.0)
@@ -543,6 +548,20 @@ def run(argv: list[str] | None = None) -> int:
     mod_weights = dv4.resolve_mod_weights_v4(
         args.mod_weights_json, [m.name for m in cfg.modalities], preset=args.mod_weights_preset
     )
+    head_wd_map: dict[str, float] = {}
+    if str(args.head_weight_decay_json).strip():
+        _hwd_obj = json.loads(str(args.head_weight_decay_json).strip())
+        if not isinstance(_hwd_obj, dict):
+            raise ValueError("--head_weight_decay_json must be a JSON object")
+        _valid_mods = {m.name for m in cfg.modalities}
+        for _k, _v in _hwd_obj.items():
+            if str(_k) not in _valid_mods:
+                raise ValueError(f"Unknown modality {_k!r} in --head_weight_decay_json")
+            _fv = float(_v)
+            if _fv < 0.0:
+                raise ValueError(f"Negative head weight decay {_fv} for {_k!r}")
+            if _fv > 0.0:
+                head_wd_map[str(_k)] = _fv
 
     oversample_weights = None
     if not args.no_oversample:
@@ -672,6 +691,7 @@ def run(argv: list[str] | None = None) -> int:
             "ss_ramp_steps": int(args.ss_ramp_steps),
             "weight_decay": float(args.weight_decay),
             "adamw_weight_decay": float(args.adamw_weight_decay),
+            "head_weight_decay": head_wd_map,
             "seed": int(args.seed),
             "val_windows": int(args.val_windows),
             "val_gen_k0": int(args.val_gen_k0),
@@ -905,6 +925,13 @@ def run(argv: list[str] | None = None) -> int:
         grad_norm = float(torch.nn.utils.clip_grad_norm_(raw_model.parameters(), float(args.grad_clip)))
         if math.isfinite(loss_acc) and math.isfinite(grad_norm):
             optimizer.step()
+            if head_wd_map:
+                with torch.no_grad():
+                    for _mname, _hwd in head_wd_map.items():
+                        if _mname in raw_model.tok.heads:
+                            _hw = getattr(raw_model.tok.heads[_mname], "weight", None)
+                            if _hw is not None:
+                                _hw.mul_(1.0 - lr_now * _hwd)
             if ema is not None:
                 ema.update(raw_model, step)
         else:

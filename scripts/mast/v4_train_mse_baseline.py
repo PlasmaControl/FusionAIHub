@@ -1050,7 +1050,24 @@ def decode_continuous_rollout_to_physical(
         for m, c in gt_c.items()
     }
 
+    def _ensure_coord_map_no_nvrtc(codec: Any, dev: torch.device) -> None:
+        # Pre-populate ev._COORD_MAPS on CPU to avoid CUDA int64 .prod() NVRTC arch bug on sm_120/Vera Rubin.
+        key = id(codec)
+        if key not in ev._COORD_MAPS:
+            fsq = codec.quantizer.fsq
+            levels_cpu = fsq._levels.detach().cpu()
+            n_codes = 1
+            for lv in levels_cpu.tolist():
+                n_codes *= int(lv)
+            index = torch.arange(n_codes, device=fsq._levels.device)
+            level_index = fsq.indices_to_level_indices(index).float().cpu()
+            target = fsq.indices_to_codes(index).float().cpu()
+            design = torch.cat([level_index, torch.ones_like(level_index[:, :1])], dim=1)
+            weight = torch.linalg.lstsq(design.double(), target.double()).solution.float()
+            ev._COORD_MAPS[key] = (levels_cpu.to(dev), weight.to(dev))
+
     def _decode_fsq_continuous(codec: Any, z_centered: Tensor, chunk: int = 24) -> np.ndarray:
+        _ensure_coord_map_no_nvrtc(codec, bundle.device)
         coords01 = fsq_centered_to_coords01(z_centered[:n_frames])  # (F, n_tok, 4) in [0, 1]
         return ev.decode_flat_chunked(codec, coords01, bundle.device, chunk=chunk)
 
@@ -1223,6 +1240,7 @@ def decode_continuous_rollout_to_physical(
         c_pr = np.full((n_frames, h_cam, w_cam), np.nan, dtype=np.float32)
         if v_idx.size > 0:
             coords_pr = fsq_centered_to_coords01(pred_cont["camera_rgb"][torch.from_numpy(v_idx)])
+            _ensure_coord_map_no_nvrtc(bundle.camera_codec, bundle.device)
             z_pr = ev.decode_flat_chunked(bundle.camera_codec, coords_pr, bundle.device)
             sc_p = np.maximum(np.nan_to_num(s_pr[v_idx], nan=float(bundle.camera_fit.s_floor)), float(bundle.camera_fit.s_floor)).astype(np.float32)
             m_p = np.nan_to_num(m_pr[v_idx], nan=0.0).astype(np.float32)
@@ -1558,6 +1576,9 @@ def evaluate_mse_rollout_cohort(
         raise RuntimeError(f"No valid cached shots found for evaluation in {cdir}")
 
     # Exact apples-to-apples v3 S_phys scorecard (direct pass into eval_v3.evaluate_decoded_cohort_v3!)
+    # Run JTFS / TokEye scoring on CPU to avoid sm_100/sm_120 NVRTC complex.abs() JIT crash.
+    score_dev = torch.device("cpu")
+    tokeye_for_score = bundle.tokeye_model.to(score_dev) if bundle.tokeye_model is not None else None
     scorecard = eval_v3.evaluate_decoded_cohort_v3(
         shot_records,
         ckpt_path=ckpt_p,
@@ -1573,8 +1594,8 @@ def evaluate_mse_rollout_cohort(
             "use_ema": bool(use_ema),
             "history_cache": True,
         },
-        tokeye_model=bundle.tokeye_model,
-        device=bundle.device,
+        tokeye_model=tokeye_for_score,
+        device=score_dev,
         signal_stds=bundle.signal_stds,
         run_sanity=include_sanity,
         dt_frame_s=timebase_v4.DT_FRAME_S,
