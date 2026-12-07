@@ -880,3 +880,36 @@ Now that Vera Rubin has delivered `IGNITE-MAST-v1`, `IGNITE-MAST-v1-Small`, `IGN
    - Graft the 2/3-gate-passing `MAR RectifiedFlowHead` onto Mirnov + Camera heads of a 300M/1B trunk (verifying `<10%` overhead at scale) and run 300-step stop-grad 2-step Pushforward + `+10/+20 ms` `Frame-MTP` polish.
 6. **Priority 6 — IGNITE v5 Multi-Tokamak Foundation Architecture (`DIII-D + MAST → SPARC / ITER`) & Paper A/B Assembly:**
    - Implement `AB-UPT / Transolver` irregular-sensor Perceiver stems with exact `SO(2)` toroidal relative-phase biases + shared view-family tokenizers / `Relative Representations` anchor alignment (closing Slide 13's `p = 0.09` cross-device gap!), calibrate `TORAX` transport parameters for an apples-to-apples calibrated transport comparator, and strip all 166 `\todo{}` placeholders from `/home/nvidia/ignitemastpaper/` to assemble the submission-ready Paper A & Paper B manuscripts!
+
+
+---
+
+## 19. Final Cluster-Cutoff Addendum (`2026-12-07 16:33 UTC`)
+
+### 19.1 Final Live Presentation & Media Updates
+- **Slide 6 (`slide_1796623944434889591_36`):** Swapped `Core Soft X-Ray` → **`Eddy Currents`** (`pf_passive_rms_ka`: `r = 0.996, NRMSE = 0.15` vs Real MAST, showing textbook Faraday-induction `+252%` vessel-wall eddy-current surge shifted `−125 ms` earlier). Updated both Slide 6 live GIF and Drive 1080p MP4 (`1tf7QDiM9B-wD-KJgehNyobcnJNn4yuVL`) in-place; kept Slide 5 (`nbi_cut`) intact.
+- **Slide 12 (`s_d3d_mast_umap`):** Upgraded both matched-50%-depth panels to identical **2D Cosine UMAP** (`umap-learn==0.6.0`, `n_neighbors=5, min_dist=0.55, random_state=1`) with 6 balanced diagnostic categories (`DIII-D L24/48: 93% 1-NN, p=0.0002` vs `IGNITE-MAST-v1 L12/24: 88% 1-NN, p=0.0001`), zero overlapping polygons/labels.
+- **Slide 19 (`SLIDES_API623237432_0`, NEW Supplement):** Added **3D Physics Tubes Across Depth** (`scripts/mast/paper_figures/fig_supp_3d_physics_tubes.py`, Procrustes-aligned from Input → L0 → 12.5% → 25% → 50% Mid showing unstructured inputs braiding into separated physics tubes).
+- **Slide 10 (`s5_slide`, `SLIDES_API932129664_0`):** Live-updated across all 8 targeted `IGNITE-MAST-v1-Small` (`v4`) tasks, removed `4-5` asterisk + bottom footnote per user preference, added light-blue (`BLUE_ACCENT=#2B6CB0`, `TINT_BLUE=#E8F3FC`) single-baseline win highlight + chip (`✓ Beats TM` / `✓ Beats GT`) alongside teal (`✓ Beats both`).
+
+### 19.2 Complete Official `IGNITE-MAST-v1-Small` Sealed `test` Results (8/8 Wave 1 + Wave 2 `task_4-5`)
+- **All 8 targeted tasks evaluated cleanly on official sealed `test` (strictly selected on `val_select`, zero test cherry-picking):**
+  - `task_1-1` (Eq. Scalars, Full FT 8k): **`0.1353 [0.1288, 0.1426]`** (`✓ Beats TM 0.150`, beats v3 `0.141`)
+  - `task_2-1` (Forecast Eq. Scalars, Full FT 8k): **`0.1482 [0.1400, 0.1576]`** (`✓ Beats TM 0.181`, beats v3 `0.157`)
+  - `task_3-3` (Eq. + Thomson 200 ms, Wave 1 LoRA — hit by Bug #1): `0.2358 [0.2212, 0.2525]` (Wave 2 re-run #1 on next cluster)
+  - `task_4-1` (Fast SXR Horiz., Wave 1 LoRA): **`0.2274 [0.2120, 0.2436]`** (`✓ Beats GT 0.230`, beats v3 `0.2301`)
+  - `task_4-2` (Fast SXR Multimodal, Wave 1 LoRA 1.5k): `0.2324 [0.2168, 0.2484]` (Wave 2 re-run #3 on next cluster)
+  - `task_4-3` (Magnetic Axis Z, Wave 1 LoRA — hit by Bug #3): `0.0993 [0.0920, 0.1073]` (Wave 2 re-run #2 on next cluster)
+  - `task_4-4` (Plasma Current Ip, Wave 1 LoRA): **`0.4250 [0.4073, 0.4437]`** (beats v3 `0.4343`)
+  - **`task_4-5` (500 kHz Mirnov MHD, Wave 2 Bug-Fixed Full FT `skip=0, mse, wd=0.02`, 16-GPU MNNVL + 20-GPU sealed test): `0.6473 [0.6017, 0.6955]` (`✓ Beats both` TokaMind `0.651` AND GenToka `0.749` AND legacy `v3` `0.6546`! `-0.0484` recovery from Wave 1 `0.6957`!)**
+- **Live Slide 10 Macro Avg (14 / 14 Sealed Test):** **`0.213`** vs TokaMind **`0.212`** / GenToka **`0.203`** (`Beats TM 9/14 · GT 8/14`).
+
+### 19.3 Forensic Audit Findings & Verified Code Fixes (Committed on `ignite-mast-v4-vera-rubin`)
+1. **Bug #1 (`task_3-3`):** `history_s=None` caused 40-frame model geometry vs 30-frame data loader, shifting actuators 50 ms early and zeroing the last 45 ms + target frame. **FIXED** (`cfg.history_s` auto-resolved to `geom.history_s`).
+2. **Bug #2 (`task_4-5`):** Hardcoded `use_last_valid_skip=True` stuck skip weight at `0.71–0.90` on stochastic MHD spectrograms (`v4` already beat `v3` on NMAE by 12–90%). **FIXED & PROVEN ON SEALED TEST** (`0.6957 → 0.6473`, beating BOTH TokaMind and GenToka!).
+3. **Bug #3 (`task_4-3` / resumes):** `--resume_adapt_ckpt` did cold AdamW restarts, repeated epoch-0 shot prefix, and didn't reset `best_nrmse` when `val_shots` changed. **FIXED** (saves/restores `opt_state`, `model_state`, `ema`, RNG offset, `val_shots` guard).
+4. **Architectural Mismatch #5 (`v4` LoRA norm drowning):** `v4` `N(0, 0.02)` embeddings (`norm ~1.0`) were frozen under LoRA while `input_adapters` grew to `norm ~14.6` (`28.7×` relative distortion vs `v3`). **FIXED** (unfreezes `pos_embed`, `modality_embed`, `device_embed`, `act_embed` under LoRA; freezes dead `tok.heads` under Full FT for clean DDP).
+5. **Full-Cluster Infrastructure Built:** Verified **`410.6 GB/s` 16-GPU Multi-Node NVLink (MNNVL)** (`CliqueId 32770`, `nvidia-imex`), 16-GPU sharded in-training validation (~60s vs 11 min), and 20-GPU (5-shard) exact TokaMark sealed `test` (`diff = 1.39e-08`, ~10 min for 1,110 shots!).
+
+### 19.4 Next-Cluster Handoff
+See tab **`Next-Cluster Handoff Prompt & Final v4 Status`** (`t.x2tzz2os6w06`) in this Google Doc and `docs/NEXT_CLUSTER_HANDOFF_PROMPT.md` on branch `ignite-mast-v4-vera-rubin` for the exact copy-paste resume prompt, HF Phase 2C paths (`nc1/ignite-mast-v4-archive/phase2c_tokamark_v1_small/`), and the 3 remaining Wave 2 commands (`task_3-3`, `task_4-3`, `task_4-2`).
