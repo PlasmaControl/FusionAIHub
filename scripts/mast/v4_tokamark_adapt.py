@@ -16,22 +16,26 @@ Supports three adaptation modes:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import csv
 import dataclasses
 import hashlib
 import json
 import math
+import os
 import sys
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 from torch import Tensor
+from torch.nn.parallel import DistributedDataParallel as DDP
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT / "src") not in sys.path:
@@ -386,6 +390,18 @@ def _save_v4_adapt_ckpt(
     return path
 
 
+def _compat_load_state_dict(model: BenchmarkAdaptModelV4, state: dict[str, Tensor]) -> None:
+    """Load adapt checkpoint state cleanly even if legacy (64,) vs (54,) act_mu/act_sd buffers differ."""
+    st = dict(state)
+    for k in ("act_mu", "act_sd"):
+        if k in st and hasattr(model, k):
+            tgt = getattr(model, k)
+            if isinstance(tgt, Tensor) and st[k].shape != tgt.shape:
+                if st[k].numel() >= tgt.numel():
+                    st[k] = st[k][: tgt.numel()].to(dtype=tgt.dtype)
+    model.load_state_dict(st, strict=True)
+
+
 def load_v4_adapt_model(
     task: tasks.TaskSpec,
     ckpt_path: Path | str,
@@ -397,8 +413,22 @@ def load_v4_adapt_model(
     cfg = bv3.BenchmarkAdaptConfigV3(**saved["cfg"])
     bcfg = dv4.IGNITEv4Config.from_dict(saved["backbone_cfg"])
     model = BenchmarkAdaptModelV4(task, cfg, backbone_cfg_override=bcfg)
-    model.load_state_dict(saved["state"], strict=True)
+    _compat_load_state_dict(model, saved["state"])
     return model.to(device).eval(), cfg, saved
+
+
+def _init_ddp_if_needed(device: str | torch.device) -> tuple[int, int, int, torch.device]:
+    """Return (rank, world_size, local_rank, dev). Initializes NCCL DDP when launched via torchrun."""
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    if world_size > 1:
+        if not dist.is_initialized():
+            dist.init_process_group(backend="nccl")
+        torch.cuda.set_device(local_rank)
+        dev = torch.device(f"cuda:{local_rank}")
+        return rank, world_size, local_rank, dev
+    return 0, 1, 0, torch.device(device)
 
 
 def train_adapt_v4(
@@ -409,45 +439,81 @@ def train_adapt_v4(
     device: str | torch.device = "cuda:0",
     num_workers: int = 8,
     use_ema_pretrained: bool = False,
+    resume_adapt_ckpt: str = "",
     force: bool = False,
 ) -> Path:
-    out_path = paths.prepare_write_root(Path(out_dir))
+    rank, world_size, local_rank, dev = _init_ddp_if_needed(device)
+    is_main = (rank == 0)
+
+    out_path = Path(out_dir)
+    if is_main:
+        out_path = paths.prepare_write_root(out_path)
+    if world_size > 1:
+        dist.barrier()
     best_path = out_path / "best.pt"
     last_path = out_path / "last.pt"
-    if best_path.exists() and not force:
+    if is_main and best_path.exists() and not force and not resume_adapt_ckpt:
         raise FileExistsError(f"{best_path} exists; pass --force 1 to overwrite")
 
     task = bv3.load_benchmark_task_v3(task_name)
-    dev = torch.device(device)
-    dv3.save_json_atomic(
-        {"task": task.name, "cfg": asdict(cfg), "format": CKPT_FORMAT_V4_ADAPT},
-        out_path / "config.json",
-        indent=2,
-    )
-    torch.manual_seed(cfg.seed)
-    np.random.seed(cfg.seed)
+    if is_main:
+        dv3.save_json_atomic(
+            {"task": task.name, "cfg": asdict(cfg), "format": CKPT_FORMAT_V4_ADAPT, "world_size": world_size},
+            out_path / "config.json",
+            indent=2,
+        )
+    torch.manual_seed(cfg.seed + rank * 1009)
+    np.random.seed(cfg.seed + rank * 1009)
 
     model = BenchmarkAdaptModelV4(task, cfg, use_ema_pretrained=use_ema_pretrained).to(dev)
+    start_step = 0
+    best_nrmse = math.inf
+    if resume_adapt_ckpt:
+        r_saved = torch.load(Path(resume_adapt_ckpt), map_location="cpu", weights_only=False)
+        _compat_load_state_dict(model, r_saved["state"])
+        start_step = int(r_saved.get("step", 0))
+        best_nrmse = float(r_saved.get("val_nrmse", math.inf))
+        if is_main:
+            print(
+                f"[v4_adapt] RESUMED from {resume_adapt_ckpt} at step={start_step} (best_val={best_nrmse:.4f})",
+                flush=True,
+            )
+
     n_tot = sum(p.numel() for p in model.parameters()) / 1e6
     n_tr = sum(p.numel() for p in model.parameters() if p.requires_grad) / 1e6
-    print(
-        f"[v4_adapt] {task.name} ft_mode={cfg.ft_mode} total={n_tot:.1f}M trainable={n_tr:.2f}M "
-        f"max_steps={cfg.max_steps} bs={cfg.batch_size}x{cfg.accum_steps} "
-        f"bb_lr={cfg.backbone_lr:.1e} hd_lr={cfg.head_lr:.1e} loss={cfg.loss_type}",
-        flush=True,
-    )
+    per_rank_bs = max(1, int(cfg.batch_size) // world_size)
+    cfg_rank = replace(cfg, batch_size=per_rank_bs, seed=cfg.seed + rank * 1009)
+    if is_main:
+        print(
+            f"[v4_adapt] {task.name} ft_mode={cfg.ft_mode} total={n_tot:.1f}M trainable={n_tr:.2f}M "
+            f"world_size={world_size} per_gpu_bs={per_rank_bs} global_bs={per_rank_bs * world_size}x{cfg.accum_steps} "
+            f"steps={start_step}->{cfg.max_steps} bb_lr={cfg.backbone_lr:.1e} hd_lr={cfg.head_lr:.1e} loss={cfg.loss_type}",
+            flush=True,
+        )
 
-    ema = copy.deepcopy(model).eval().requires_grad_(False)
+    ema = copy.deepcopy(model).eval().requires_grad_(False) if is_main else None
+    train_model: nn.Module = model
+    if world_size > 1:
+        train_model = DDP(
+            model,
+            device_ids=[local_rank],
+            output_device=local_rank,
+            find_unused_parameters=False,
+            static_graph=bool(cfg.grad_checkpointing),
+        )
+
     opt = bv3._build_adapt_optimizer(model, cfg)  # type: ignore[arg-type]
     params = [p for p in model.parameters() if p.requires_grad]
     accum_steps = max(1, int(cfg.accum_steps))
     loss_type = str(cfg.loss_type or "smooth_nrmse")
 
     log_path = out_path / "train_log.csv"
-    with log_path.open("w", newline="", encoding="utf-8") as f:
-        csv.writer(f).writerow(["step", "train_loss", "val_nrmse", "seconds"])
+    if is_main and not (resume_adapt_ckpt and log_path.exists()):
+        with log_path.open("w", newline="", encoding="utf-8") as f:
+            csv.writer(f).writerow(["step", "train_loss", "val_nrmse", "seconds"])
 
     def _validate(step_idx: int) -> float:
+        assert ema is not None
         bv3.validate_split_hygiene_v3("val_select", role="select")
         val_shots = bv3._evenly_spaced_shots(tasks.split_shots("val_select"), int(cfg.val_shots))
         pred = bv3._blind_to_targets_any(bv3.make_adapt_predict_fn_v3(ema, task, dev))  # type: ignore[arg-type]
@@ -463,12 +529,12 @@ def train_adapt_v4(
         )
         return float(res.task_nrmse)
 
-    stream = bv3._iter_train_batches_endless(task, cfg, num_workers=num_workers)
+    stream = bv3._iter_train_batches_endless(task, cfg_rank, num_workers=max(2, num_workers // world_size))
     started = time.monotonic()
-    best_nrmse = math.inf
     win_loss, win_n = 0.0, 0
+    steps_run = 0
 
-    for step in range(1, int(cfg.max_steps) + 1):
+    for step in range(start_step + 1, int(cfg.max_steps) + 1):
         mult = bv3._adapt_lr_mult(step - 1, cfg)
         for pg in opt.param_groups:
             pg["lr"] = pg["base_lr"] * mult
@@ -476,27 +542,38 @@ def train_adapt_v4(
         opt.zero_grad(set_to_none=True)
         step_loss = 0.0
         finite = True
-        for _ in range(accum_steps):
+        for acc_i in range(accum_steps):
             batch = next(stream)
             in_phys, in_std, act_phys, lv_std, tgt_std, fut_phys, fut_std = bv3._batch_to_tensors_v3(
                 batch, task, dev, include_targets=True
             )
-            model.train()
-            with torch.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=(dev.type == "cuda")):
-                pred_std = model(
-                    in_phys, in_std, act_phys, lv_std,
-                    future_obs_phys=fut_phys, future_obs_std=fut_std,
-                )
-            if loss_type == "smooth_nrmse":
-                loss = bv3.masked_smooth_nrmse(pred_std, tgt_std, huber_delta=float(cfg.huber_delta))
-            else:
-                loss = headroom_direct.masked_mse(pred_std, tgt_std)
-            lv = float(loss.detach())
-            if not math.isfinite(lv):
-                finite = False
-            else:
-                (loss / float(accum_steps)).backward()
-                step_loss += lv / float(accum_steps)
+            train_model.train()
+            sync_ctx = (
+                train_model.no_sync()
+                if (world_size > 1 and acc_i < accum_steps - 1)
+                else contextlib.nullcontext()
+            )
+            with sync_ctx:
+                with torch.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=(dev.type == "cuda")):
+                    pred_std = train_model(
+                        in_phys, in_std, act_phys, lv_std,
+                        future_obs_phys=fut_phys, future_obs_std=fut_std,
+                    )
+                if loss_type == "smooth_nrmse":
+                    loss = bv3.masked_smooth_nrmse(pred_std, tgt_std, huber_delta=float(cfg.huber_delta))
+                else:
+                    loss = headroom_direct.masked_mse(pred_std, tgt_std)
+                lv = float(loss.detach())
+                if not math.isfinite(lv):
+                    finite = False
+                else:
+                    (loss / float(accum_steps)).backward()
+                    step_loss += lv / float(accum_steps)
+
+        if world_size > 1:
+            fin_t = torch.tensor(1 if finite else 0, device=dev, dtype=torch.int32)
+            dist.all_reduce(fin_t, op=dist.ReduceOp.MIN)
+            finite = bool(fin_t.item() == 1)
 
         if finite:
             gn = float(torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip))
@@ -509,34 +586,40 @@ def train_adapt_v4(
         else:
             opt.zero_grad(set_to_none=True)
 
-        bv3._update_ema(ema, model, min(cfg.ema_decay, (1 + step) / (10 + step)))
+        if is_main and ema is not None:
+            bv3._update_ema(ema, model, min(cfg.ema_decay, (1 + step) / (10 + step)))
+        steps_run += 1
 
-        if step == 1 or step % 200 == 0:
+        if is_main and (steps_run == 1 or step % 200 == 0):
             elapsed_s = max(time.monotonic() - started, 1e-6)
             print(
-                f"[v4_adapt] {task.name} ({cfg.ft_mode}) step={step}/{cfg.max_steps} "
+                f"[v4_adapt] {task.name} ({cfg.ft_mode}, {world_size}GPU) step={step}/{cfg.max_steps} "
                 f"loss={win_loss / max(win_n, 1):.5f} lr={opt.param_groups[0]['lr']:.2e} "
-                f"({step / elapsed_s:.2f} step/s, elapsed={elapsed_s:.1f}s)",
+                f"({steps_run / elapsed_s:.2f} step/s, elapsed={elapsed_s:.1f}s)",
                 flush=True,
             )
 
         if (cfg.val_every > 0 and step % cfg.val_every == 0) or step == cfg.max_steps:
-            val_nrmse = _validate(step)
-            elapsed_s = time.monotonic() - started
-            with log_path.open("a", newline="", encoding="utf-8") as f:
-                csv.writer(f).writerow([step, win_loss / max(win_n, 1), val_nrmse, f"{elapsed_s:.1f}"])
-            _save_v4_adapt_ckpt(last_path, ema, cfg, task, step=step, val_nrmse=val_nrmse)
-            improved = math.isfinite(val_nrmse) and val_nrmse < best_nrmse
-            if improved:
-                best_nrmse = val_nrmse
-                _save_v4_adapt_ckpt(best_path, ema, cfg, task, step=step, val_nrmse=val_nrmse)
-            print(
-                f"[v4_adapt] {task.name} ({cfg.ft_mode}) VAL step={step}/{cfg.max_steps} "
-                f"val_select_nrmse={val_nrmse:.4f} best={best_nrmse:.4f}"
-                f"{' *BEST*' if improved else ''} (elapsed={elapsed_s:.1f}s)",
-                flush=True,
-            )
-            win_loss, win_n = 0.0, 0
+            if is_main:
+                assert ema is not None
+                val_nrmse = _validate(step)
+                elapsed_s = time.monotonic() - started
+                with log_path.open("a", newline="", encoding="utf-8") as f:
+                    csv.writer(f).writerow([step, win_loss / max(win_n, 1), val_nrmse, f"{elapsed_s:.1f}"])
+                _save_v4_adapt_ckpt(last_path, ema, cfg, task, step=step, val_nrmse=val_nrmse)
+                improved = math.isfinite(val_nrmse) and val_nrmse < best_nrmse
+                if improved:
+                    best_nrmse = val_nrmse
+                    _save_v4_adapt_ckpt(best_path, ema, cfg, task, step=step, val_nrmse=val_nrmse)
+                print(
+                    f"[v4_adapt] {task.name} ({cfg.ft_mode}, {world_size}GPU) VAL step={step}/{cfg.max_steps} "
+                    f"val_select_nrmse={val_nrmse:.4f} best={best_nrmse:.4f}"
+                    f"{' *BEST*' if improved else ''} (elapsed={elapsed_s:.1f}s)",
+                    flush=True,
+                )
+                win_loss, win_n = 0.0, 0
+            if world_size > 1:
+                dist.barrier()
 
     return best_path
 
@@ -612,6 +695,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--task", required=True)
     p.add_argument("--ckpt", default=str(DEFAULT_V1_SMALL_CKPT), help="Pretrained v4 checkpoint (for train)")
     p.add_argument("--adapt_ckpt", default="", help="Trained adapt best.pt (for eval)")
+    p.add_argument("--resume_adapt_ckpt", default="", help="Resume adapt training from last.pt/best.pt (supports multi-GPU DDP!)")
     p.add_argument("--out_dir", required=True)
     p.add_argument("--ft_mode", choices=["lora", "frozen", "full"], default="lora")
     p.add_argument("--lora_rank", type=int, default=32)
@@ -675,19 +759,25 @@ def main(argv: Sequence[str] | None = None) -> int:
             device=args.device,
             num_workers=int(args.num_workers),
             use_ema_pretrained=bool(args.use_ema_pretrained),
+            resume_adapt_ckpt=str(args.resume_adapt_ckpt),
             force=bool(args.force),
         )
-        if args.mode == "train_and_eval":
+        rank = int(os.environ.get("RANK", "0"))
+        if args.mode == "train_and_eval" and rank == 0:
+            eval_dev = f"cuda:{os.environ.get('LOCAL_RANK', '0')}" if int(os.environ.get("WORLD_SIZE", "1")) > 1 else args.device
             eval_adapt_v4(
                 args.task,
                 best_p,
                 Path(args.out_dir) / f"eval_{args.eval_split}",
                 split=args.eval_split,
                 allow_sealed_test=bool(args.allow_sealed_test),
-                device=args.device,
+                device=eval_dev,
                 num_workers=int(args.num_workers),
                 batch_size=int(args.eval_batch_size),
             )
+        if dist.is_initialized():
+            dist.barrier()
+            dist.destroy_process_group()
     else:
         ckpt = Path(args.adapt_ckpt) if args.adapt_ckpt else (Path(args.out_dir) / "best.pt")
         eval_adapt_v4(
