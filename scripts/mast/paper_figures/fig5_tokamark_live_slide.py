@@ -34,6 +34,7 @@ if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
 from style import (  # noqa: E402
+    BLUE_ACCENT,
     DARK_SLATE,
     DEFAULT_OUT_DIR,
     GOLD_DARK,
@@ -52,6 +53,8 @@ from style import (  # noqa: E402
     draw_rounded_box,
 )
 
+TINT_BLUE = "#E8F3FC"  # Soft light-blue highlight/chip when beating one baseline
+
 DEFAULT_REPORT_JSON = Path(
     "/models/intermediate/mast/v3_5ms/eval/same_split_tokamark_val_report_17of17/same_split_tokamark_report.json"
 )
@@ -63,9 +66,7 @@ DEFAULT_V1_SMALL_DIR = Path(
 )
 
 V1_SMALL_TUNING_TASKS = {
-    "task_1-1", "task_1-2", "task_1-3",
-    "task_2-1", "task_2-2", "task_2-3",
-    "task_3-1", "task_3-2", "task_3-3",
+    "task_1-1", "task_2-1", "task_3-3",
     "task_4-1", "task_4-2", "task_4-3", "task_4-4", "task_4-5",
 }
 
@@ -83,7 +84,7 @@ TASKS_META: list[tuple[str, str]] = [
     ("task_4-2", "4-2   Fast SXR (Multimodal)"),
     ("task_4-3", "4-3   Magnetic Axis Z"),
     ("task_4-4", "4-4   Plasma Current Ip"),
-    ("task_4-5", "4-5*  500 kHz Mirnov MHD"),
+    ("task_4-5", "4-5   500 kHz Mirnov MHD"),
 ]
 
 GROUP_BREAK_INDICES = {3, 6, 9}
@@ -164,23 +165,27 @@ def build_figure(
             if beats_tm and beats_gt:
                 n_beats_both += 1
 
-            if used_v1s and beats_tm and beats_gt:
-                status_txt, status_col, status_bg = "★ v1-Small best", TEAL, TINT_TEAL
-            elif used_v1s:
-                status_txt, status_col, status_bg = "★ v1-Small", NAVY, TINT_NAVY
+            if used_v1s:
+                if beats_tm and beats_gt:
+                    status_txt, status_col, status_bg = "✓ Beats both", TEAL, TINT_TEAL
+                elif beats_gt:
+                    status_txt, status_col, status_bg = "✓ Beats GT", BLUE_ACCENT, TINT_BLUE
+                elif beats_tm:
+                    status_txt, status_col, status_bg = "✓ Beats TM", BLUE_ACCENT, TINT_BLUE
+                elif ties_gt:
+                    status_txt, status_col, status_bg = "Ties GenToka", DARK_SLATE, TINT_SLATE
+                else:
+                    status_txt, status_col, status_bg = "Complete", SLATE, TINT_SLATE
+            elif tk in V1_SMALL_TUNING_TASKS:
+                status_txt, status_col, status_bg = "Tuning…", GOLD_DARK, TINT_AMBER
             elif beats_tm and beats_gt:
                 status_txt, status_col, status_bg = "✓ Beats both", TEAL, TINT_TEAL
             elif beats_gt:
-                status_txt, status_col, status_bg = "✓ Beats GT", TEAL, TINT_TEAL
-            elif tk in V1_SMALL_TUNING_TASKS:
-                if beats_tm:
-                    status_txt, status_col, status_bg = "✓ TM · Tuning…", GOLD_DARK, TINT_AMBER
-                else:
-                    status_txt, status_col, status_bg = "Tuning v1-Small…", GOLD_DARK, TINT_AMBER
+                status_txt, status_col, status_bg = "✓ Beats GT", BLUE_ACCENT, TINT_BLUE
             elif ties_gt:
-                status_txt, status_col, status_bg = "Ties GenToka", NAVY, TINT_NAVY
+                status_txt, status_col, status_bg = "Ties GenToka", DARK_SLATE, TINT_SLATE
             elif beats_tm:
-                status_txt, status_col, status_bg = "✓ Beats TM", NAVY, TINT_NAVY
+                status_txt, status_col, status_bg = "✓ Beats TM", BLUE_ACCENT, TINT_BLUE
             else:
                 status_txt, status_col, status_bg = "Complete", SLATE, TINT_SLATE
         else:
@@ -234,8 +239,8 @@ def build_figure(
         bbox=dict(boxstyle="round,pad=0.36,rounding_size=0.35", facecolor=pill_bg, edgecolor=pill_col, lw=1.25),
     )
 
-    # Full-width spacious table canvas with room for crisp 1-line 4-5* note at bottom
-    ax = fig.add_axes([0.028, 0.056, 0.944, 0.836])
+    # Full-width spacious table canvas (zero subtitle, zero bottom footnote)
+    ax = fig.add_axes([0.028, 0.032, 0.944, 0.860])
     ax.set_xlim(0.0, 1.0)
     ax.set_ylim(0.0, 1.0)
     ax.axis("off")
@@ -312,7 +317,9 @@ def build_figure(
         zs_is_best = (r["zs"] is not None) and (r["zs"] <= best_val + 1e-6)
         ft_is_best = (r["ft"] is not None) and (r["ft"] <= best_val + 1e-6)
 
-        # Soft teal cell highlight when IGNITE Finetuned is best (lowest)
+        ft_beats_one_pill = r["status_txt"] in ("✓ Beats TM", "✓ Beats GT")
+
+        # Soft teal cell highlight when IGNITE Finetuned beats both; soft light-blue when beating one
         if ft_is_best:
             ax.add_patch(
                 mpatches.Rectangle(
@@ -326,6 +333,21 @@ def build_figure(
                 mpatches.Rectangle(
                     (0.002, ry_bot + 0.004), 0.008, row_h - 0.008,
                     facecolor=TEAL, edgecolor="none", zorder=3,
+                )
+            )
+        elif ft_beats_one_pill:
+            ax.add_patch(
+                mpatches.Rectangle(
+                    (v_seps[3] + 0.002, ry_bot + 0.002),
+                    v_seps[4] - v_seps[3] - 0.004,
+                    row_h - 0.004,
+                    facecolor=TINT_BLUE, edgecolor="none", zorder=2,
+                )
+            )
+            ax.add_patch(
+                mpatches.Rectangle(
+                    (0.002, ry_bot + 0.004), 0.008, row_h - 0.008,
+                    facecolor=BLUE_ACCENT, edgecolor="none", zorder=3,
                 )
             )
         if zs_is_best or zs_beats_both:
@@ -387,7 +409,7 @@ def build_figure(
         # IGNITE (Finetuned)
         if r["ft"] is not None:
             ft_beats_one = r["ft"] < max(r["tm"], r["gt"]) - 1e-6
-            ft_col = TEAL if ft_is_best else (NAVY if ft_beats_one else DARK_SLATE)
+            ft_col = TEAL if ft_is_best else (BLUE_ACCENT if ft_beats_one_pill else (NAVY if ft_beats_one else DARK_SLATE))
             ax.text(
                 x_ft, ry_mid, _fmt(r["ft"]),
                 fontsize=12.9 if ft_is_best else 12.6,
@@ -463,13 +485,6 @@ def build_figure(
     # Subtle vertical grid separators
     for vx in v_seps:
         ax.plot([vx, vx], [tbl_bot + 0.005, tbl_top - hdr_h], color=GRID, lw=0.9, zorder=3)
-
-    # Single crisp 1-line note explaining the 4-5* asterisk
-    fig.text(
-        0.028, 0.020,
-        "* Constant-mean baseline = 0.685 (99.2% of TokaMind) — pixelwise L2 breaks on stochastic MHD (see Supplement).",
-        fontsize=11.5, color=DARK_SLATE, style="italic", ha="left", va="bottom",
-    )
 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)

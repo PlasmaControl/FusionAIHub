@@ -20,6 +20,7 @@ import contextlib
 import copy
 import csv
 import dataclasses
+import datetime
 import hashlib
 import json
 import math
@@ -145,6 +146,17 @@ def apply_lora_to_ignite_v4(
         model.act_cross.o = LoRALinearV4(model.act_cross.o, rank=rank, alpha=alpha, dropout=dropout)  # type: ignore[assignment]
     for p in model.out_norm.parameters():
         p.requires_grad_(True)
+    # Unfreeze small v4 conditioning embeddings (~0.4M params) so N(0, 0.02) norms are not drowned by input adapters
+    for submod_name in ("pos_embed", "modality_embed"):
+        submod = getattr(model.tok, submod_name, None)
+        if submod is not None:
+            for p in submod.parameters():
+                p.requires_grad_(True)
+    for submod_name in ("device_embed", "act_embed"):
+        submod = getattr(model, submod_name, None)
+        if submod is not None and (submod_name != "act_embed" or model.act_cross is not None):
+            for p in submod.parameters():
+                p.requires_grad_(True)
     if train_heads:
         for p in model.tok.heads.parameters():
             p.requires_grad_(True)
@@ -211,6 +223,11 @@ class BenchmarkAdaptModelV4(nn.Module):
             )
         elif cfg.ft_mode == "frozen":
             freeze_ignite_v4_backbone(self.backbone)
+        elif cfg.ft_mode == "full":
+            # Pretraining token prediction heads are unused during TokaMark encode(); freeze for clean DDP
+            if hasattr(self.backbone, "tok") and hasattr(self.backbone.tok, "heads"):
+                for p in self.backbone.tok.heads.parameters():
+                    p.requires_grad_(False)
 
         self.sub_cfg = self.backbone.cfg
         d_model = int(self.sub_cfg.d_model)
@@ -371,21 +388,26 @@ def _save_v4_adapt_ckpt(
     *,
     step: int,
     val_nrmse: float,
+    raw_model: BenchmarkAdaptModelV4 | None = None,
+    opt: torch.optim.Optimizer | None = None,
 ) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    torch.save(
-        {
-            "format": CKPT_FORMAT_V4_ADAPT,
-            "state": {k: v.detach().cpu() for k, v in model.state_dict().items()},
-            "cfg": asdict(cfg),
-            "backbone_cfg": model.sub_cfg.to_dict(),
-            "task": task.name,
-            "step": int(step),
-            "val_nrmse": float(val_nrmse),
-        },
-        tmp,
-    )
+    payload: dict[str, Any] = {
+        "format": CKPT_FORMAT_V4_ADAPT,
+        "state": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+        "cfg": asdict(cfg),
+        "backbone_cfg": model.sub_cfg.to_dict(),
+        "task": task.name,
+        "step": int(step),
+        "val_nrmse": float(val_nrmse),
+        "val_shots": int(cfg.val_shots),
+    }
+    if raw_model is not None:
+        payload["model_state"] = {k: v.detach().cpu() for k, v in raw_model.state_dict().items()}
+    if opt is not None:
+        payload["opt_state"] = opt.state_dict()
+    torch.save(payload, tmp)
     tmp.replace(path)
     return path
 
@@ -424,7 +446,7 @@ def _init_ddp_if_needed(device: str | torch.device) -> tuple[int, int, int, torc
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     if world_size > 1:
         if not dist.is_initialized():
-            dist.init_process_group(backend="nccl")
+            dist.init_process_group(backend="nccl", timeout=datetime.timedelta(minutes=90))
         torch.cuda.set_device(local_rank)
         dev = torch.device(f"cuda:{local_rank}")
         return rank, world_size, local_rank, dev
@@ -456,6 +478,10 @@ def train_adapt_v4(
         raise FileExistsError(f"{best_path} exists; pass --force 1 to overwrite")
 
     task = bv3.load_benchmark_task_v3(task_name)
+    # BUG FIX #1: Always resolve history_s to match model.geom.history_s so data loader & actuator alignment match!
+    if not task.markovian and cfg.history_s is None:
+        _geom = bv3.compute_task_frame_geometry_v3(task, history_s=None)
+        cfg = replace(cfg, history_s=float(_geom.history_s))
     if is_main:
         dv3.save_json_atomic(
             {"task": task.name, "cfg": asdict(cfg), "format": CKPT_FORMAT_V4_ADAPT, "world_size": world_size},
@@ -468,41 +494,57 @@ def train_adapt_v4(
     model = BenchmarkAdaptModelV4(task, cfg, use_ema_pretrained=use_ema_pretrained).to(dev)
     start_step = 0
     best_nrmse = math.inf
+    r_saved: dict[str, Any] | None = None
     if resume_adapt_ckpt:
         r_saved = torch.load(Path(resume_adapt_ckpt), map_location="cpu", weights_only=False)
-        _compat_load_state_dict(model, r_saved["state"])
+        _compat_load_state_dict(model, r_saved.get("model_state", r_saved["state"]))
         start_step = int(r_saved.get("step", 0))
-        best_nrmse = float(r_saved.get("val_nrmse", math.inf))
+        saved_vs = r_saved.get("val_shots", r_saved.get("cfg", {}).get("val_shots"))
+        if saved_vs is not None and int(saved_vs) == int(cfg.val_shots):
+            best_nrmse = float(r_saved.get("val_nrmse", math.inf))
+        else:
+            best_nrmse = math.inf
         if is_main:
             print(
-                f"[v4_adapt] RESUMED from {resume_adapt_ckpt} at step={start_step} (best_val={best_nrmse:.4f})",
+                f"[v4_adapt] RESUMED from {resume_adapt_ckpt} at step={start_step} "
+                f"(best_val={best_nrmse:.4f}, opt_state={'opt_state' in r_saved})",
                 flush=True,
             )
 
     n_tot = sum(p.numel() for p in model.parameters()) / 1e6
     n_tr = sum(p.numel() for p in model.parameters() if p.requires_grad) / 1e6
     per_rank_bs = max(1, int(cfg.batch_size) // world_size)
-    cfg_rank = replace(cfg, batch_size=per_rank_bs, seed=cfg.seed + rank * 1009)
+    cfg_rank = replace(cfg, batch_size=per_rank_bs, seed=cfg.seed + rank * 1009 + start_step * 7919)
     if is_main:
         print(
             f"[v4_adapt] {task.name} ft_mode={cfg.ft_mode} total={n_tot:.1f}M trainable={n_tr:.2f}M "
             f"world_size={world_size} per_gpu_bs={per_rank_bs} global_bs={per_rank_bs * world_size}x{cfg.accum_steps} "
-            f"steps={start_step}->{cfg.max_steps} bb_lr={cfg.backbone_lr:.1e} hd_lr={cfg.head_lr:.1e} loss={cfg.loss_type}",
+            f"steps={start_step}->{cfg.max_steps} history_s={cfg.history_s} skip={cfg.use_last_valid_skip} "
+            f"wd={cfg.weight_decay:.3g} bb_lr={cfg.backbone_lr:.1e} hd_lr={cfg.head_lr:.1e} loss={cfg.loss_type}",
             flush=True,
         )
 
-    ema = copy.deepcopy(model).eval().requires_grad_(False) if is_main else None
+    ema = copy.deepcopy(model).eval().requires_grad_(False)
+    if r_saved is not None:
+        _compat_load_state_dict(ema, r_saved["state"])
     train_model: nn.Module = model
     if world_size > 1:
         train_model = DDP(
             model,
             device_ids=[local_rank],
             output_device=local_rank,
-            find_unused_parameters=False,
+            find_unused_parameters=(not bool(cfg.grad_checkpointing)),
             static_graph=bool(cfg.grad_checkpointing),
         )
 
     opt = bv3._build_adapt_optimizer(model, cfg)  # type: ignore[arg-type]
+    if r_saved is not None and "opt_state" in r_saved:
+        try:
+            opt.load_state_dict(r_saved["opt_state"])
+        except Exception as exc:
+            if is_main:
+                print(f"[v4_adapt] WARN: could not restore opt_state ({exc}); using fresh optimizer", flush=True)
+    r_saved = None
     params = [p for p in model.parameters() if p.requires_grad]
     accum_steps = max(1, int(cfg.accum_steps))
     loss_type = str(cfg.loss_type or "smooth_nrmse")
@@ -514,20 +556,68 @@ def train_adapt_v4(
 
     def _validate(step_idx: int) -> float:
         assert ema is not None
-        bv3.validate_split_hygiene_v3("val_select", role="select")
+        if is_main:
+            bv3.validate_split_hygiene_v3("val_select", role="select")
         val_shots = bv3._evenly_spaced_shots(tasks.split_shots("val_select"), int(cfg.val_shots))
         pred = bv3._blind_to_targets_any(bv3.make_adapt_predict_fn_v3(ema, task, dev))  # type: ignore[arg-type]
-        res = harness.score(
-            task,
-            pred,
-            out_path / "val" / f"step_{step_idx:06d}",
-            split="val_select",
-            shots=val_shots,
-            history_s=cfg.history_s if not task.markovian else None,
-            num_workers=num_workers,
-            batch_size=max(128, cfg.batch_size),
-        )
-        return float(res.task_nrmse)
+        if world_size == 1:
+            res = harness.score(
+                task,
+                pred,
+                out_path / "val" / f"step_{step_idx:06d}",
+                split="val_select",
+                shots=val_shots,
+                history_s=model.geom.history_s if not task.markovian else None,
+                num_workers=num_workers,
+                batch_size=max(128, cfg.batch_size),
+            )
+            return float(res.task_nrmse)
+        from tokamark.evaluator import WindowMetricsAccumulator, compute_metrics
+        my_shots = val_shots[rank::world_size]
+        acc = WindowMetricsAccumulator(task=task.name)
+        if my_shots:
+            batches = harness.iter_windows(
+                task,
+                my_shots,
+                test_mode=True,
+                history_s=model.geom.history_s if not task.markovian else None,
+                num_workers=max(2, min(4, len(my_shots))),
+                batch_size=128,
+            )
+            for batch in batches:
+                predictions = pred(batch)
+                checked = {
+                    name: harness._check_prediction(name, predictions.get(name), target)
+                    for name, target in batch.targets.items()
+                }
+                n = len(batch.shot_ids)
+                for name, target in batch.targets.items():
+                    acc.add_batch(
+                        y_target=target.astype(np.float64).reshape(n, -1),
+                        y_pred=checked[name].astype(np.float64).reshape(n, -1),
+                        shot_ids=batch.shot_ids,
+                        window_indices=batch.window_indices,
+                        feature_name=name,
+                    )
+        local_df = acc.to_dataframe()
+        gathered: list[Any] = [None] * world_size
+        dist.all_gather_object(gathered, local_df)
+        val_score = math.nan
+        if is_main:
+            dfs = [g for g in gathered if g is not None and len(g) > 0]
+            merged_acc = WindowMetricsAccumulator(task=task.name)
+            merged_acc._chunks = dfs
+            val_dir = paths.prepare_write_root(out_path / "val" / f"step_{step_idx:06d}")
+            table = compute_metrics(
+                task=task.name,
+                output_dir=val_dir,
+                window_metrics_accumulator=merged_acc,
+                save_shot_metrics=True,
+                save_task_metrics=True,
+            )
+            val_score = float(table.loc[task.name, "NRMSE_mean"])
+        dist.barrier()
+        return val_score
 
     stream = bv3._iter_train_batches_endless(task, cfg_rank, num_workers=max(2, num_workers // world_size))
     started = time.monotonic()
@@ -586,7 +676,7 @@ def train_adapt_v4(
         else:
             opt.zero_grad(set_to_none=True)
 
-        if is_main and ema is not None:
+        if ema is not None:
             bv3._update_ema(ema, model, min(cfg.ema_decay, (1 + step) / (10 + step)))
         steps_run += 1
 
@@ -600,13 +690,14 @@ def train_adapt_v4(
             )
 
         if (cfg.val_every > 0 and step % cfg.val_every == 0) or step == cfg.max_steps:
+            val_nrmse = _validate(step)
             if is_main:
-                assert ema is not None
-                val_nrmse = _validate(step)
                 elapsed_s = time.monotonic() - started
                 with log_path.open("a", newline="", encoding="utf-8") as f:
                     csv.writer(f).writerow([step, win_loss / max(win_n, 1), val_nrmse, f"{elapsed_s:.1f}"])
-                _save_v4_adapt_ckpt(last_path, ema, cfg, task, step=step, val_nrmse=val_nrmse)
+                _save_v4_adapt_ckpt(
+                    last_path, ema, cfg, task, step=step, val_nrmse=val_nrmse, raw_model=model, opt=opt
+                )
                 improved = math.isfinite(val_nrmse) and val_nrmse < best_nrmse
                 if improved:
                     best_nrmse = val_nrmse
@@ -634,58 +725,215 @@ def eval_adapt_v4(
     device: str | torch.device = "cuda:0",
     num_workers: int = 8,
     batch_size: int = 128,
+    max_shots: int = 0,
+    shard_idx: int = 0,
+    num_shards: int = 1,
 ) -> dict[str, Any]:
+    import pickle
+    import pandas as pd
+    from tokamark.evaluator import WindowMetricsAccumulator, aggregate_windows_metrics, compute_metrics
+
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    own_pg = False
+    if world_size > 1:
+        if not dist.is_initialized():
+            torch.cuda.set_device(local_rank)
+            dist.init_process_group(backend="nccl", timeout=datetime.timedelta(minutes=90))
+            own_pg = True
+        dev = torch.device(f"cuda:{local_rank}")
+    else:
+        dev = torch.device(device)
+    is_main = (rank == 0)
+
     task = bv3.load_benchmark_task_v3(task_name)
-    dev = torch.device(device)
     model, cfg, saved = load_v4_adapt_model(task, ckpt_path, dev)
     mode_tag = f"v4_adapt_{cfg.ft_mode}"
-    bv3.check_sealed_test_guard(
-        split,
-        task_name=task.name,
-        mode=mode_tag,
-        allow_sealed_test=allow_sealed_test,
-    )
-    out_path = paths.prepare_write_root(Path(out_dir))
-    shots = tasks.split_shots(split)
+    if is_main:
+        bv3.check_sealed_test_guard(
+            split,
+            task_name=task.name,
+            mode=mode_tag,
+            allow_sealed_test=allow_sealed_test,
+        )
+    if world_size > 1:
+        dist.barrier()
+
+    out_path = paths.prepare_write_root(Path(out_dir)) if is_main else Path(out_dir)
+    shots = list(tasks.split_shots(split))
+    if max_shots > 0 and max_shots < len(shots):
+        idx = np.linspace(0, len(shots) - 1, int(max_shots), dtype=int)
+        shots = [shots[int(i)] for i in dict.fromkeys(idx.tolist())]
+    if int(num_shards) > 1:
+        shots = shots[int(shard_idx)::int(num_shards)]
     pred_fn = bv3._blind_to_targets_any(bv3.make_adapt_predict_fn_v3(model, task, dev))  # type: ignore[arg-type]
 
-    res = harness.score(
-        task,
-        pred_fn,
-        out_path / f"eval_{split}",
-        split=split,
-        shots=shots,
-        history_s=cfg.history_s if not task.markovian else None,
-        num_workers=min(int(num_workers), max(1, len(shots))),
-        batch_size=int(batch_size),
-    )
-    per_shot_vals = res.per_shot["NRMSE"].dropna().to_numpy(dtype=np.float64)
-    ci_lo, ci_hi = headroom_table.bootstrap_ci(per_shot_vals)
-    record = {
-        "task": task.name,
-        "split": split,
-        "mode": mode_tag,
-        "ckpt_path": str(ckpt_path),
-        "pretrained_ckpt": str(cfg.ckpt_path),
-        "step": int(saved["step"]),
-        "val_select_nrmse": float(saved["val_nrmse"]),
-        "nrmse": float(res.task_nrmse),
-        "ci_lo": float(ci_lo),
-        "ci_hi": float(ci_hi),
-        "n_shots": int(len(res.per_shot)),
-        "n_windows": int(res.n_windows),
-        "per_signal": [
-            {"feature_name": str(r.feature_name), "nrmse": float(r.NRMSE)}
-            for r in res.per_signal.itertuples(index=False)
-        ],
-    }
-    dv3.save_json_atomic(record, out_path / "score.json", indent=2)
+    if world_size == 1:
+        res = harness.score(
+            task,
+            pred_fn,
+            out_path / f"eval_{split}",
+            split=split,
+            shots=shots,
+            history_s=model.geom.history_s if not task.markovian else None,
+            num_workers=min(int(num_workers), max(1, len(shots))),
+            batch_size=int(batch_size),
+        )
+        per_shot_vals = res.per_shot["NRMSE"].dropna().to_numpy(dtype=np.float64)
+        ci_lo, ci_hi = headroom_table.bootstrap_ci(per_shot_vals)
+        record = {
+            "task": task.name,
+            "split": split,
+            "mode": mode_tag,
+            "ckpt_path": str(ckpt_path),
+            "pretrained_ckpt": str(cfg.ckpt_path),
+            "step": int(saved["step"]),
+            "val_select_nrmse": float(saved["val_nrmse"]),
+            "nrmse": float(res.task_nrmse),
+            "ci_lo": float(ci_lo),
+            "ci_hi": float(ci_hi),
+            "n_shots": int(len(res.per_shot)),
+            "n_windows": int(res.n_windows),
+            "per_signal": [
+                {"feature_name": str(r.feature_name), "nrmse": float(r.NRMSE)}
+                for r in res.per_signal.itertuples(index=False)
+            ],
+        }
+        dv3.save_json_atomic(record, out_path / "score.json", indent=2)
+        print(
+            f"[v4_adapt_eval] {task.name} ({cfg.ft_mode}, {split}): "
+            f"NRMSE={record['nrmse']:.4f} [{record['ci_lo']:.4f}, {record['ci_hi']:.4f}] "
+            f"(shots={record['n_shots']}, windows={record['n_windows']})",
+            flush=True,
+        )
+        return record
+
+    # Exact multi-GPU shot-sharded evaluation (100% mathematically identical to harness.score)
+    my_shots = shots[rank::world_size]
+    t0 = time.monotonic()
+    acc = WindowMetricsAccumulator(task=task.name)
+    seen: set[tuple[int, int]] = set()
+    if my_shots:
+        batches = harness.iter_windows(
+            task,
+            my_shots,
+            test_mode=True,
+            history_s=model.geom.history_s if not task.markovian else None,
+            num_workers=min(int(num_workers), max(1, len(my_shots))),
+            batch_size=int(batch_size),
+        )
+        for batch in batches:
+            pairs = list(zip(batch.shot_ids.tolist(), batch.window_indices.tolist()))
+            if len(set(pairs)) != len(pairs) or seen.intersection(pairs):
+                raise ValueError(f"task {task.name}: duplicate (shot, window) pair on rank {rank}")
+            predictions = pred_fn(batch)
+            checked = {
+                name: harness._check_prediction(name, predictions.get(name), target)
+                for name, target in batch.targets.items()
+            }
+            n = len(batch.shot_ids)
+            for name, target in batch.targets.items():
+                acc.add_batch(
+                    y_target=target.astype(np.float64).reshape(n, -1),
+                    y_pred=checked[name].astype(np.float64).reshape(n, -1),
+                    shot_ids=batch.shot_ids,
+                    window_indices=batch.window_indices,
+                    feature_name=name,
+                )
+            seen.update(pairs)
+    local_df = acc.to_dataframe()
     print(
-        f"[v4_adapt_eval] {task.name} ({cfg.ft_mode}, {split}): "
-        f"NRMSE={record['nrmse']:.4f} [{record['ci_lo']:.4f}, {record['ci_hi']:.4f}] "
-        f"(shots={record['n_shots']}, windows={record['n_windows']})",
+        f"[v4_adapt_eval] rank {rank}/{world_size} {task.name} ({split}) finished "
+        f"{len(my_shots)} shots / {len(seen)} windows in {time.monotonic() - t0:.1f}s",
         flush=True,
     )
+    gathered: list[Any] = [None] * world_size
+    dist.all_gather_object(gathered, (local_df, len(seen)))
+
+    record: dict[str, Any] = {}
+    if is_main:
+        dfs = [g[0] for g in gathered if g[0] is not None and len(g[0]) > 0]
+        total_windows = sum(int(g[1]) for g in gathered)
+        if int(num_shards) > 1:
+            shard_df = pd.concat(dfs, ignore_index=True) if dfs else pd.DataFrame()
+            shard_file = out_path / f"shard_{int(shard_idx)}_of_{int(num_shards)}.pkl"
+            payload = {
+                "task": task.name,
+                "split": split,
+                "mode": mode_tag,
+                "ckpt_path": str(ckpt_path),
+                "pretrained_ckpt": str(cfg.ckpt_path),
+                "step": int(saved["step"]),
+                "val_select_nrmse": float(saved["val_nrmse"]),
+                "shard_idx": int(shard_idx),
+                "num_shards": int(num_shards),
+                "world_size": int(world_size),
+                "n_windows": int(total_windows),
+                "df": shard_df,
+            }
+            with shard_file.open("wb") as f:
+                pickle.dump(payload, f)
+            print(
+                f"[v4_adapt_eval] SAVED SHARD {shard_idx}/{num_shards} {task.name} ({split}, {world_size}GPU): "
+                f"windows={total_windows}, rows={len(shard_df)}, elapsed={time.monotonic() - t0:.1f}s -> {shard_file}",
+                flush=True,
+            )
+            record = {"shard_file": str(shard_file), "n_windows": int(total_windows)}
+        else:
+            if not dfs:
+                raise ValueError(f"task {task.name}: no windows were scored across {world_size} ranks")
+            merged_acc = WindowMetricsAccumulator(task=task.name)
+            merged_acc._chunks = dfs
+            eval_out_dir = paths.prepare_write_root(out_path / f"eval_{split}")
+            table = compute_metrics(
+                task=task.name,
+                output_dir=eval_out_dir,
+                window_metrics_accumulator=merged_acc,
+                save_shot_metrics=True,
+                save_task_metrics=True,
+            )
+            task_nrmse = float(table.loc[task.name, "NRMSE_mean"])
+            signals = table.drop(index=task.name)["NRMSE_mean"]
+            if not np.isfinite(task_nrmse):
+                raise RuntimeError(f"task {task.name}: TokaMark task score is not finite ({task_nrmse})")
+            per_signal = pd.DataFrame({"feature_name": signals.index.astype(str), "NRMSE": signals.to_numpy()})
+            _, shots_table, _ = aggregate_windows_metrics(merged_acc.to_dataframe())
+            per_shot = pd.DataFrame({"shot_id": shots_table.index.to_numpy(), "NRMSE": shots_table["NRMSE"].to_numpy()})
+            shot_mean = float(per_shot["NRMSE"].mean())
+            if not abs(shot_mean - task_nrmse) <= 1e-9 * max(1.0, abs(task_nrmse)):
+                raise RuntimeError(f"task {task.name}: shot_mean {shot_mean} != task_nrmse {task_nrmse}")
+            per_shot_vals = per_shot["NRMSE"].dropna().to_numpy(dtype=np.float64)
+            ci_lo, ci_hi = headroom_table.bootstrap_ci(per_shot_vals)
+            record = {
+                "task": task.name,
+                "split": split,
+                "mode": mode_tag,
+                "ckpt_path": str(ckpt_path),
+                "pretrained_ckpt": str(cfg.ckpt_path),
+                "step": int(saved["step"]),
+                "val_select_nrmse": float(saved["val_nrmse"]),
+                "nrmse": float(task_nrmse),
+                "ci_lo": float(ci_lo),
+                "ci_hi": float(ci_hi),
+                "n_shots": int(len(per_shot)),
+                "n_windows": int(total_windows),
+                "eval_world_size": int(world_size),
+                "per_signal": [
+                    {"feature_name": str(r.feature_name), "nrmse": float(r.NRMSE)}
+                    for r in per_signal.itertuples(index=False)
+                ],
+            }
+            dv3.save_json_atomic(record, out_path / "score.json", indent=2)
+            print(
+                f"[v4_adapt_eval] {task.name} ({cfg.ft_mode}, {split}, {world_size}GPU): "
+                f"NRMSE={record['nrmse']:.4f} [{record['ci_lo']:.4f}, {record['ci_hi']:.4f}] "
+                f"(shots={record['n_shots']}, windows={record['n_windows']}, elapsed={time.monotonic() - t0:.1f}s)",
+                flush=True,
+            )
+    dist.barrier()
+    if own_pg:
+        dist.destroy_process_group()
     return record
 
 
@@ -709,6 +957,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--accum_steps", type=int, default=1)
     p.add_argument("--backbone_lr", type=float, default=3e-4)
     p.add_argument("--head_lr", type=float, default=1e-3)
+    p.add_argument("--weight_decay", type=float, default=0.02)
+    p.add_argument("--use_last_valid_skip", type=int, default=-1, help="-1=auto (False for task_4-5/spectrograms), 0=False, 1=True")
+    p.add_argument("--shuffle_pool_factor", type=int, default=16)
     p.add_argument("--loss_type", choices=["smooth_nrmse", "mse"], default="smooth_nrmse")
     p.add_argument("--huber_delta", type=float, default=4.0)
     p.add_argument("--val_every", type=int, default=1000)
@@ -716,6 +967,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--eval_split", default="val_report")
     p.add_argument("--allow_sealed_test", action="store_true")
     p.add_argument("--eval_batch_size", type=int, default=128)
+    p.add_argument("--max_shots", type=int, default=0, help="Optional shot cap for non-test sanity checks")
+    p.add_argument("--shard_idx", type=int, default=0, help="Multi-node eval shard index (0..num_shards-1)")
+    p.add_argument("--num_shards", type=int, default=1, help="Total multi-node eval shards")
     p.add_argument("--grad_checkpointing", type=int, default=0)
     p.add_argument("--use_ema_pretrained", type=int, default=0)
     p.add_argument("--actuator_stats_path", default=str(DEFAULT_V4_ACT_STATS))
@@ -724,6 +978,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--force", type=int, default=0)
     args = p.parse_args(argv)
+
+    if int(args.use_last_valid_skip) < 0:
+        _tk = bv3.load_benchmark_task_v3(args.task)
+        use_lv_skip = not (
+            _tk.name == "task_4-5" or any(s.name in tasks.SPECTROGRAM_SIGNALS for s in _tk.outputs)
+        )
+    else:
+        use_lv_skip = bool(int(args.use_last_valid_skip))
 
     cfg = bv3.BenchmarkAdaptConfigV3(
         init="pretrained",
@@ -742,6 +1004,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         accum_steps=int(args.accum_steps),
         backbone_lr=float(args.backbone_lr),
         head_lr=float(args.head_lr),
+        weight_decay=float(args.weight_decay),
+        use_last_valid_skip=bool(use_lv_skip),
+        shuffle_pool_factor=int(args.shuffle_pool_factor),
         loss_type=str(args.loss_type),
         huber_delta=float(args.huber_delta),
         val_every=int(args.val_every),
@@ -762,8 +1027,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             resume_adapt_ckpt=str(args.resume_adapt_ckpt),
             force=bool(args.force),
         )
-        rank = int(os.environ.get("RANK", "0"))
-        if args.mode == "train_and_eval" and rank == 0:
+        if args.mode == "train_and_eval":
             eval_dev = f"cuda:{os.environ.get('LOCAL_RANK', '0')}" if int(os.environ.get("WORLD_SIZE", "1")) > 1 else args.device
             eval_adapt_v4(
                 args.task,
@@ -774,6 +1038,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 device=eval_dev,
                 num_workers=int(args.num_workers),
                 batch_size=int(args.eval_batch_size),
+                max_shots=int(args.max_shots),
             )
         if dist.is_initialized():
             dist.barrier()
@@ -789,6 +1054,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             device=args.device,
             num_workers=int(args.num_workers),
             batch_size=int(args.eval_batch_size),
+            max_shots=int(args.max_shots),
+            shard_idx=int(args.shard_idx),
+            num_shards=int(args.num_shards),
         )
     return 0
 
