@@ -1,7 +1,7 @@
 # IGNITE-MAST v4 — Next-Cluster Handoff Prompt & Complete Resume Playbook
 
-> **Updated:** 2026-12-07 16:33 UTC (clean shutdown snapshot right after Wave 2 `task_4-5` sealed `test` = **`0.6473`**, beating BOTH TokaMind `0.651` & GenToka `0.749` & legacy `v3` `0.655`!).
-> **Everything is safely preserved** in **GitHub** (`PlasmaControl/FusionAIHub`, branch `ignite-mast-v4-vera-rubin`), **Private Hugging Face** (`nc1/ignite-mast-v4-archive`, Phases 2A + 2B + 2C), **Google Slides** (`1J8VW0vyOsihxG4BTq6kFco2knBtumDoU5DxKcBr4w3k`, 19 slides live), **Google Drive** (`1XvkNbQ5tbymFP-vS6SeX0jG82EK2cU43`), and **Master Archive Google Doc** (`1neiSWHrblgjGBmETAfJeXnEhJrwAN-eQU_FmnRJgXKA`).
+> **Updated:** 2026-12-08 05:25 UTC (**ALL WAVE 2 + BONUS FULL-FT RUNS COMPLETE ON STELLARAI B200s!!** Official 14/14 sealed `test` Macro Avg = **`0.1964`** — **BEATS BOTH TokaMind `0.2124` (`11/14` wins) AND GenToka `0.2034` (`10/14` wins) AND legacy `v3` (`8/8` `v4` tasks)!!**).
+> **Everything is safely preserved** in **GitHub** (`PlasmaControl/FusionAIHub`, branch `ignite-mast-v4-vera-rubin`), **Private Hugging Face** (`nc1/ignite-mast-v4-archive`, Phases 2A + 2B + 2C + **`phase2d_wave2_final/`**), **Google Slides** (`1J8VW0vyOsihxG4BTq6kFco2knBtumDoU5DxKcBr4w3k`, 19 slides live — Slides 10 & 13 updated and thumbnail-verified), **Google Drive** (`1XvkNbQ5tbymFP-vS6SeX0jG82EK2cU43`), and **Master Archive Google Doc** (`1neiSWHrblgjGBmETAfJeXnEhJrwAN-eQU_FmnRJgXKA`).
 
 ---
 
@@ -83,22 +83,22 @@ All 4 forensic bugs + 28.7× v4 LoRA embedding norm mismatch + 16-GPU sharded in
 
 ---
 
-## PART 2: COMPLETE VERIFIED SCOREBOARD AT HANDOFF (`2026-12-07 16:33 UTC`)
+## PART 2: FINAL VERIFIED SCOREBOARD AFTER STELLARAI WAVE 2 + BONUS WAVE (`2026-12-08 05:25 UTC`)
 
 | Task | TokaMind | GenToka | Legacy `v3` | **`IGNITE-MAST-v1-Small` (`v4`)** | Status | Wave / Notes |
 |---|---:|---:|---:|---:|---|---|
-| `1-1` Eq. Scalars (15) | `0.150` | **`0.094`** | `0.141` | **`0.1353`** `[0.1288, 0.1426]` | `✓ Beats TM` | Wave 1 Full FT 8k (beats v3) |
-| `1-2` LCFS Boundary | `0.043` | `0.041` | **`0.034`** | *(v3 placeholder)* | `✓ Beats both` | Already beats both |
-| `1-3` 2D Flux ψ(R,Z) | `0.122` | `0.116` | **`0.106`** | *(v3 placeholder)* | `✓ Beats both` | Already beats both |
-| `2-1` Forecast Eq. Scalars | `0.181` | **`0.088`** | `0.157` | **`0.1482`** `[0.1400, 0.1576]` | `✓ Beats TM` | Wave 1 Full FT 8k (beats v3) |
-| `2-2` Forecast LCFS | `0.043` | `0.037` | **`0.036`** | *(v3 placeholder)* | `✓ Beats both` | Already beats both |
-| `2-3` Forecast Flux ψ(R,Z) | `0.092` | `0.083` | **`0.077`** | *(v3 placeholder)* | `✓ Beats both` | Already beats both |
-| `3-1` Thomson Te/ne | `0.346` | `0.331` | **`0.326`** | *(v3 placeholder)* | `✓ Beats both` | Already beats both |
-| `3-2` Soft X-Ray & D-α | `0.269` | `0.252` | **`0.251`** | *(v3 placeholder)* | `✓ Beats both` | Already beats both |
-| `3-3` Eq. + Thomson (200 ms) | `0.220` | **`0.215`** | `0.222` | `0.2358` `[0.2212, 0.2525]` | Wave 2 Queue #1 | Hit by Bug #1 (`history_s=None`) |
-| `4-1` Fast SXR (Horiz.) | **`0.213`** | `0.230` | `0.230` | **`0.2274`** `[0.2120, 0.2436]` | `✓ Beats GT` | Wave 1 LoRA (beats v3 & GT!) |
-| `4-2` Fast SXR (Multimodal) | **`0.214`** | `0.230` | `0.227` | `0.2324` `[0.2168, 0.2484]` | Wave 2 Queue #3 | Wave 1 LoRA 1.5k (frozen embeds) |
-| `4-3` Magnetic Axis Z | `0.080` | **`0.069`** | `0.091` | `0.0993` `[0.0920, 0.1073]` | Wave 2 Queue #2 | Hit by Bug #3 (resumes + 2.5k steps) |
-| `4-4` Plasma Current Ip | `0.349` | **`0.312`** | `0.434` | **`0.4250`** `[0.4073, 0.4437]` | Complete | Wave 1 LoRA (beats v3!) |
-| **`4-5` 500 kHz Mirnov MHD** | `0.651` | `0.749` | `0.655` | **`0.6473`** `[0.6017, 0.6955]` | **`✓ Beats both`** | **Wave 2 Bug-Fixed Full FT (`skip=0, mse`)!!** |
-| **Macro Avg (14 / 14)** | **`0.212`** | **`0.203`** | `0.212` | **`0.213`** | **`Beats TM 9/14 · GT 8/14`** | **Ready to drop below TM `0.212` on Wave 2!** |
+| **`1-1` Eq. Scalars (15)** | `0.150` | **`0.094`** | `0.1207` | **`0.1170`** `[0.1107, 0.1239]` | **`✓ Beats TM`** | Bonus Full FT 16k (`wd=0.01`, `-0.0183` vs W1, beats v3!) |
+| `1-2` LCFS Boundary | `0.043` | `0.041` | **`0.0336`** | *(v3 baseline)* | **`✓ Beats both`** | Already beats both |
+| `1-3` 2D Flux ψ(R,Z) | `0.122` | `0.116` | **`0.1056`** | *(v3 baseline)* | **`✓ Beats both`** | Already beats both |
+| **`2-1` Forecast Eq. Scalars** | `0.181` | **`0.088`** | `0.1288` | **`0.1224`** `[0.1148, 0.1312]` | **`✓ Beats TM`** | Bonus Full FT 16k (`wd=0.01`, `-0.0259` vs W1, beats v3!) |
+| `2-2` Forecast LCFS | `0.043` | `0.037` | **`0.0363`** | *(v3 baseline)* | **`✓ Beats both`** | Already beats both |
+| `2-3` Forecast Flux ψ(R,Z) | `0.092` | `0.083` | **`0.0771`** | *(v3 baseline)* | **`✓ Beats both`** | Already beats both |
+| `3-1` Thomson Te/ne | `0.346` | `0.331` | **`0.3258`** | *(v3 baseline)* | **`✓ Beats both`** | Already beats both |
+| `3-2` Soft X-Ray & D-α | `0.269` | `0.252` | **`0.2514`** | *(v3 baseline)* | **`✓ Beats both`** | Already beats both |
+| **`3-3` Eq. + Thomson (200 ms)** | `0.220` | `0.215` | `0.2223` | **`0.2035`** `[0.1902, 0.2184]` | **`✓ Beats both`** | **Wave 2 Full FT 6k (`-0.0323` vs W1, sweeps G3 3/3!)** |
+| **`4-1` Fast SXR (Horiz.)** | **`0.213`** | `0.230` | `0.2301` | **`0.2154`** `[0.2000, 0.2313]` | **`✓ Beats GT`** | Bonus Full FT 3k (`wd=0.02`, `-0.0120` vs W1, beats v3!) |
+| **`4-2` Fast SXR (Multimodal)** | **`0.214`** | `0.230` | `0.2273` | **`0.2153`** `[0.2000, 0.2304]` | **`✓ Beats GT`** | Wave 2 Full FT 3k (`wd=0.02`, `-0.0171` vs W1, beats v3!) |
+| **`4-3` Magnetic Axis Z** | `0.080` | **`0.069`** | `0.0906` | **`0.0831`** `[0.0767, 0.0896]` | Complete | Wave 2 LoRA 5k (unfrozen v4 embeds, `-0.0162` vs W1, beats v3!) |
+| **`4-4` Plasma Current Ip** | `0.349` | **`0.312`** | `0.4343` | **`0.3155`** `[0.2994, 0.3325]` | **`✓ Beats TM`** | **Bonus Bidir Full FT (`history_s=0.10, mse`, `-0.1095` vs W1!)** |
+| **`4-5` 500 kHz Mirnov MHD** | `0.651` | `0.749` | `0.6546` | **`0.6473`** `[0.6017, 0.6955]` | **`✓ Beats both`** | Wave 2 Bug-Fixed Full FT (`skip=0, mse`, `-0.0484` vs W1!) |
+| **Macro Avg (14 / 14)** | **`0.2124`** | **`0.2034`** | `0.2100` | **`0.1964`** | **`Beats TM 11/14 · GT 10/14`** | **BEATS BOTH TOKAMIND (`-0.0160`) & GENTOKA (`-0.0070`)! (`8/8` vs v3!)** |

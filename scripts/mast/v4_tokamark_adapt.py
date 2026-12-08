@@ -356,7 +356,7 @@ class BenchmarkAdaptModelV4(nn.Module):
             code_part,
             acts_v4,
             device_id=0,
-            temporal_causal=True,
+            temporal_causal=(not bool(self.cfg.use_inverse_bidirectional)),
         )
         h = self.backbone.tok._strip_prefix(h_full)
         h_out = h[:, self.geom.f_out_start : self.geom.f_out_end, :, :]
@@ -445,9 +445,13 @@ def _init_ddp_if_needed(device: str | torch.device) -> tuple[int, int, int, torc
     rank = int(os.environ.get("RANK", "0"))
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     if world_size > 1:
-        if not dist.is_initialized():
-            dist.init_process_group(backend="nccl", timeout=datetime.timedelta(minutes=90))
         torch.cuda.set_device(local_rank)
+        if not dist.is_initialized():
+            dist.init_process_group(
+                backend="nccl",
+                timeout=datetime.timedelta(minutes=90),
+                device_id=torch.device(f"cuda:{local_rank}"),
+            )
         dev = torch.device(f"cuda:{local_rank}")
         return rank, world_size, local_rank, dev
     return 0, 1, 0, torch.device(device)
@@ -520,6 +524,7 @@ def train_adapt_v4(
             f"[v4_adapt] {task.name} ft_mode={cfg.ft_mode} total={n_tot:.1f}M trainable={n_tr:.2f}M "
             f"world_size={world_size} per_gpu_bs={per_rank_bs} global_bs={per_rank_bs * world_size}x{cfg.accum_steps} "
             f"steps={start_step}->{cfg.max_steps} history_s={cfg.history_s} skip={cfg.use_last_valid_skip} "
+            f"bidir={bool(cfg.use_inverse_bidirectional)} "
             f"wd={cfg.weight_decay:.3g} bb_lr={cfg.backbone_lr:.1e} hd_lr={cfg.head_lr:.1e} loss={cfg.loss_type}",
             flush=True,
         )
@@ -573,6 +578,8 @@ def train_adapt_v4(
             )
             return float(res.task_nrmse)
         from tokamark.evaluator import WindowMetricsAccumulator, compute_metrics
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
         my_shots = val_shots[rank::world_size]
         acc = WindowMetricsAccumulator(task=task.name)
         if my_shots:
@@ -582,7 +589,7 @@ def train_adapt_v4(
                 test_mode=True,
                 history_s=model.geom.history_s if not task.markovian else None,
                 num_workers=max(2, min(4, len(my_shots))),
-                batch_size=128,
+                batch_size=64,
             )
             for batch in batches:
                 predictions = pred(batch)
@@ -640,7 +647,7 @@ def train_adapt_v4(
             train_model.train()
             sync_ctx = (
                 train_model.no_sync()
-                if (world_size > 1 and acc_i < accum_steps - 1)
+                if (world_size > 1 and acc_i < accum_steps - 1 and not bool(cfg.grad_checkpointing))
                 else contextlib.nullcontext()
             )
             with sync_ctx:
@@ -740,7 +747,11 @@ def eval_adapt_v4(
     if world_size > 1:
         if not dist.is_initialized():
             torch.cuda.set_device(local_rank)
-            dist.init_process_group(backend="nccl", timeout=datetime.timedelta(minutes=90))
+            dist.init_process_group(
+                backend="nccl",
+                timeout=datetime.timedelta(minutes=90),
+                device_id=torch.device(f"cuda:{local_rank}"),
+            )
             own_pg = True
         dev = torch.device(f"cuda:{local_rank}")
     else:
@@ -959,6 +970,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--head_lr", type=float, default=1e-3)
     p.add_argument("--weight_decay", type=float, default=0.02)
     p.add_argument("--use_last_valid_skip", type=int, default=-1, help="-1=auto (False for task_4-5/spectrograms), 0=False, 1=True")
+    p.add_argument("--bidirectional", type=int, default=0, help="1=bidirectional temporal attention across history + known future actuators + masked target queries")
     p.add_argument("--shuffle_pool_factor", type=int, default=16)
     p.add_argument("--loss_type", choices=["smooth_nrmse", "mse"], default="smooth_nrmse")
     p.add_argument("--huber_delta", type=float, default=4.0)
@@ -1006,6 +1018,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         head_lr=float(args.head_lr),
         weight_decay=float(args.weight_decay),
         use_last_valid_skip=bool(use_lv_skip),
+        use_inverse_bidirectional=bool(int(args.bidirectional)),
         shuffle_pool_factor=int(args.shuffle_pool_factor),
         loss_type=str(args.loss_type),
         huber_delta=float(args.huber_delta),

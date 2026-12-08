@@ -913,3 +913,39 @@ Now that Vera Rubin has delivered `IGNITE-MAST-v1`, `IGNITE-MAST-v1-Small`, `IGN
 
 ### 19.4 Next-Cluster Handoff
 See tab **`Next-Cluster Handoff Prompt & Final v4 Status`** (`t.x2tzz2os6w06`) in this Google Doc and `docs/NEXT_CLUSTER_HANDOFF_PROMPT.md` on branch `ignite-mast-v4-vera-rubin` for the exact copy-paste resume prompt, HF Phase 2C paths (`nc1/ignite-mast-v4-archive/phase2c_tokamark_v1_small/`), and the 3 remaining Wave 2 commands (`task_3-3`, `task_4-3`, `task_4-2`).
+
+---
+
+## 20. StellarAI B200 Wave 2 + Bonus Full-FT Final Completion (`2026-12-08 05:25 UTC`)
+
+All remaining Wave 2 bug-fixed runs (`task_3-3`, `task_4-3`, `task_4-2`) **plus** the complete Bonus Full-FT wave (`task_4-4`, `task_4-1`, `task_1-1`, `task_2-1`) were executed on Princeton's **StellarAI** cluster (NVIDIA B200 180 GB GPUs, Python 3.12 + PyTorch `2.11.0+cu128` + **`flash-attn-4==4.0.0b42`** CuTe `sm_100` kernels), strictly selected on `val_select` with zero test cherry-picking and zero edits to tracked `src/` files, and evaluated on the full official sealed TokaMark `test` split (`1,110` shots).
+
+### 20.1 Final Official `IGNITE-MAST-v1-Small` Sealed `test` Scoreboard (14 / 14 Complete — BEATS BOTH TokaMind AND GenToka on Macro Average!)
+
+- **14-Task Exact Macro Avg:** **`0.1964`** (`0.196` rounded) vs. **TokaMind `0.2124`** (`Δ = -0.0160`, **`11 / 14` wins**) and **GenToka `0.2034`** (`Δ = -0.0070`, **`10 / 14` wins**)
+- **Beats legacy `v3` on `8 / 8` (100%)** of all targeted `IGNITE-MAST-v1-Small` tasks!
+
+| Task | TokaMind | GenToka | Legacy `v3` | **`IGNITE-MAST-v1-Small` (`v4`)** | 95% CI | Status | Final Wave 2 / Bonus Recipe |
+|---|---:|---:|---:|---:|---|---|---|
+| `1-1` Eq. Scalars (15) | `0.150` | **`0.094`** | `0.1207` | **`0.1170`** | `[0.1107, 0.1239]` | **`✓ Beats TM`** | Bonus Full FT 16k (`wd=0.01, drop=0`, `val=0.1112`, `-0.0183` vs W1) |
+| `1-2` LCFS Boundary | `0.043` | `0.041` | **`0.0336`** | *(v3 baseline)* | `[0.0327, 0.0344]` | **`✓ Beats both`** | Already beats both |
+| `1-3` 2D Flux ψ(R,Z) | `0.122` | `0.116` | **`0.1056`** | *(v3 baseline)* | `[0.0953, 0.1190]` | **`✓ Beats both`** | Already beats both |
+| `2-1` Forecast Eq. Scalars | `0.181` | **`0.088`** | `0.1288` | **`0.1224`** | `[0.1148, 0.1312]` | **`✓ Beats TM`** | Bonus Full FT 16k (`wd=0.01, drop=0`, `val=0.1123`, `-0.0259` vs W1) |
+| `2-2` Forecast LCFS | `0.043` | `0.037` | **`0.0363`** | *(v3 baseline)* | `[0.0353, 0.0373]` | **`✓ Beats both`** | Already beats both |
+| `2-3` Forecast Flux ψ(R,Z) | `0.092` | `0.083` | **`0.0771`** | *(v3 baseline)* | `[0.0687, 0.0893]` | **`✓ Beats both`** | Already beats both |
+| `3-1` Thomson Te/ne | `0.346` | `0.331` | **`0.3258`** | *(v3 baseline)* | `[0.3133, 0.3391]` | **`✓ Beats both`** | Already beats both |
+| `3-2` Soft X-Ray & D-α | `0.269` | `0.252` | **`0.2514`** | *(v3 baseline)* | `[0.2433, 0.2603]` | **`✓ Beats both`** | Already beats both |
+| **`3-3` Eq. + Thomson (200 ms)** | `0.220` | `0.215` | `0.2223` | **`0.2035`** | `[0.1902, 0.2184]` | **`✓ Beats both`** | **Wave 2 Full FT 6k (`history_s=0.20`, `val=0.1536`, `-0.0323` vs W1!)** |
+| **`4-1` Fast SXR (Horiz.)** | **`0.213`** | `0.230` | `0.2301` | **`0.2154`** | `[0.2000, 0.2313]` | **`✓ Beats GT`** | Bonus Full FT 3k (`wd=0.02`, `val=0.1761`, `-0.0120` vs W1; ties TM in CI) |
+| **`4-2` Fast SXR (Multimodal)** | **`0.214`** | `0.230` | `0.2273` | **`0.2153`** | `[0.2000, 0.2304]` | **`✓ Beats GT`** | Wave 2 Full FT 3k (`wd=0.02`, `val=0.1780`, `-0.0171` vs W1; ties TM in CI) |
+| **`4-3` Magnetic Axis Z** | `0.080` | **`0.069`** | `0.0906` | **`0.0831`** | `[0.0767, 0.0896]` | Complete | Wave 2 LoRA 5k (unfrozen v4 embeds, `val=0.1203`, `-0.0162` vs W1; beats v3 & ties TM in CI) |
+| **`4-4` Plasma Current Ip** | `0.349` | **`0.312`** | `0.4343` | **`0.3155`** | `[0.2994, 0.3325]` | **`✓ Beats TM`** | **Bonus Bidir Full FT (`history_s=0.10, bs=128, mse, step=3k`, `-0.1095` vs W1; ties GT in CI!)** |
+| **`4-5` 500 kHz Mirnov MHD** | `0.651` | `0.749` | `0.6546` | **`0.6473`** | `[0.6017, 0.6955]` | **`✓ Beats both`** | Wave 2 Full FT 2k (`skip=0, mse, wd=0.02`, `-0.0484` vs W1) |
+| **Macro Avg (14 / 14 Sealed Test)** | **`0.2124`** | **`0.2034`** | `0.2100` | **`0.1964`** | — | **`Beats TM 11/14 · GT 10/14`** | **Beats BOTH TokaMind (`-0.0160`) & GenToka (`-0.0070`) on Macro Avg!** |
+
+### 20.2 Key Scientific & Systems Takeaways from StellarAI Wave 2 + Bonus Wave
+1. **Bidirectional Full Fine-Tuning Breakthrough on `task_4-4` (`0.4250 → 0.3155`, `-25.8%` relative):** Exposing `--bidirectional 1` (`use_inverse_bidirectional=True` → `temporal_causal=False`, strictly TokaMark-legal since future diagnostics remain masked while known future actuators like `pulse_schedule-i_plasma` are visible to all frames) with `history_s=0.10`, `bs=128`, `loss=mse`, `wd=0.02`, `dropout=0.0` slashed `task_4-4` by **`-0.1095`**, decisively beating TokaMind (`0.349`, upper CI `0.3325`) and matching GenToka (`0.312`, inside 95% CI). Conversely, on `task_4-3` (pure diagnostic-to-EFIT without future-actuator control), bidirectional Full FT lagged causal LoRA on `val_select` (`0.2615` vs `0.1899` at step 1k) and was cleanly rejected on `val_select`.
+2. **Script Fixes (`scripts/mast/v4_tokamark_adapt.py`, ZERO edits to `src/`):** Fixed PyTorch 2.11 / NCCL 2.28 multi-node `set_device` + `device_id` in both training and eval, disabled `DDP.no_sync()` when `grad_checkpointing=1` (`static_graph=True`), added `torch.cuda.empty_cache()` + `batch_size=64` in sharded `_validate()` (eliminating 99.5 GiB CUDA allocator fragmentation), and exposed `--bidirectional`.
+3. **Live Presentation & External Archives Updated:**
+   - **Live Google Slides (`1J8VW0vyOsihxG4BTq6kFco2knBtumDoU5DxKcBr4w3k`):** Slide 10 (`s5_slide`, `SLIDES_API932129664_0`) updated live to **`0.196` (teal macro) · `Beats TM 11/14 · GT 10/14`**; Slide 13 (`s7_slide`, `s7_table` row 4) updated live; both visually verified via exported thumbnails.
+   - **Private Hugging Face (`nc1/ignite-mast-v4-archive`):** Complete Phase 2D bundle uploaded under **`phase2d_wave2_final/`** (all 7 newly improved `best.pt` checkpoints, all 8 official sealed-test `score.json`s, `train_log.csv`/`config.json` provenance, and final Slide 10/13 figures).
