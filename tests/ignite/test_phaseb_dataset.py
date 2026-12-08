@@ -62,23 +62,20 @@ def test_item_and_collate_shapes(tmp_path):
     cfg = _tiny()
     _write_cache(tmp_path, "s1", cfg.max_frames + 1, cfg)
     ds = FrameCodeDataset(tmp_path, ["s1"], cfg)
-    codes, act, present, live, text = ds[0]
+    codes, act, present, live = ds[0]
     for m in cfg.modalities:
         assert codes[m.name].shape == (cfg.max_frames, m.n_tok)
         assert codes[m.name].dtype == torch.long  # decompressed from int16 cache
     assert act.shape == (cfg.max_frames, cfg.actuator_dim)
     assert present.shape == (len(cfg.modalities),)
-    assert text.shape == (0,)  # no text_embeds -> zero-width
     # with no live_end table every frame is live, so the loss is bit-identical to the
     # old path
     assert live.shape == (cfg.max_frames,) and bool((live == 1.0).all())
-    cb, ab, pb, lb, tb = _collate_frames([ds[0], ds[1]])
+    cb, ab, pb, lb = _collate_frames([ds[0], ds[1]])
     for m in cfg.modalities:
         assert cb[m.name].shape == (2, cfg.max_frames, m.n_tok)
     assert ab.shape == (2, cfg.max_frames, cfg.actuator_dim)
-    assert pb.shape == (2, len(cfg.modalities))
     assert lb.shape == (2, cfg.max_frames)
-    assert tb.shape == (2, 0)  # collated zero-width text
 
 
 def test_live_end_masks_post_shot_frames(tmp_path):
@@ -165,7 +162,7 @@ def test_sliding_windows_are_offset(tmp_path):
     cfg = _tiny()
     _write_cache(tmp_path, "s1", cfg.max_frames + 2, cfg)
     ds = FrameCodeDataset(tmp_path, ["s1"], cfg)
-    c0 = ds[0][0]  # items are (codes, act, presence, live, text)
+    c0 = ds[0][0]  # items are (codes, act, presence, live)
     c1 = ds[1][0]
     # window 1 is window 0 shifted by one frame -> frame1 of w0 == frame0 of w1
     assert torch.equal(c0["a"][1], c1["a"][0])
@@ -515,3 +512,60 @@ def test_actuator_noise_spares_constant_channels():
     assert not torch.equal(noisy[:, :, 0], actuators[:, :, 0])
     trainer.config = td.TrainConfig()
     assert trainer._noisy(actuators) is actuators
+
+
+def test_actuator_events_detects_nbi_and_ech_steps():
+    """Steps of the total NBI / ECH power are found, merged within the gap, and only
+    before the plasma end."""
+    raw = np.zeros((60, 88), dtype=np.float32)
+    raw[20:, 12] = 2.5e6  # one beam on at frame 20
+    raw[40:, 0] = 1.0e6  # ECH on at frame 40
+    raw[55:, 13] = 3.0e6  # a beam after the plasma end
+    assert td.actuator_events(raw, n_live=50) == [20, 40]
+    assert td.actuator_events(raw, n_live=50, ech_mw=2.0) == [20]
+    assert td.actuator_events(np.zeros((60, 88)), n_live=60) == []
+
+
+def test_event_windows_and_weights(tmp_path, monkeypatch):
+    """Event oversampling adds windows whose predicted frames hold a step, and the
+    frames after a step get the event weight in ``live``."""
+    cfg = _tiny()  # max_frames 4, k0 2
+    n = 30
+    _write_cache(tmp_path, "s1", n, cfg)
+    side = tmp_path / "act"
+    side.mkdir()
+    raw = np.zeros((n, 88), dtype=np.float32)
+    raw[15:, 12] = 5e6
+    torch.save({"actuators_global": torch.zeros(n, 88), "actuators_raw": raw}, side / "s1.pt")
+    monkeypatch.setattr(td, "_ACT_GLOBAL_DIR", str(side))
+    events = td.actuator_events(raw, n)
+    assert events
+    ds = FrameCodeDataset(
+        tmp_path, ["s1"], cfg, windows_per_shot=2, window_sample="random",
+        event_windows_per_shot=3, event_weight=4.0, event_frames=2,
+    )
+    pool = ds._event_starts[0]
+    assert pool and all(any(s + cfg.k0_seed < e <= s + cfg.max_frames - 1 for e in events) for s in pool)
+    ds.set_epoch(0)
+    assert len(ds.index) == 2 + min(3, len(pool))
+    start = pool[0]
+    ds.index = [(0, start)]
+    live = ds[0][3]
+    frames = torch.arange(start, start + cfg.max_frames)
+    hit = torch.zeros_like(live, dtype=torch.bool)
+    for e in events:
+        hit |= (frames >= e) & (frames < e + 2)
+    assert bool(hit.any())
+    assert torch.equal(live, torch.where(hit, torch.tensor(4.0), torch.tensor(1.0)))
+
+
+def test_phase_timer_knows_every_phase_the_trainer_laps():
+    """A lap on an unknown phase raises KeyError on the first profiled step."""
+    import inspect
+    import re
+
+    lapped = set(re.findall(r'lap\("(\w+)"', inspect.getsource(td.Trainer)))
+    assert lapped <= set(td._PhaseTimer.PHASES), lapped - set(td._PhaseTimer.PHASES)
+    timer = td._PhaseTimer(torch.device("cpu"))
+    timer.lap("rollout")
+    assert "rollout" in timer.summary()

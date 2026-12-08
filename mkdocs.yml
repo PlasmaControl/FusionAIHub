@@ -79,6 +79,7 @@ nav:
       - clusters/stellar.md
       - clusters/frontier.md
       - clusters/stellarai.md
+      - clusters/nvidia.md
       - clusters/adding-a-cluster.md
   - Data:
       - data/corpus.md
@@ -92,6 +93,12 @@ nav:
       - models/stage2-with-video-plan.md
       - models/ignite-rollout-quality-plan.md
       - models/ignite-v4-diagnosis.md
+      - models/ignite-mast-design.md
+      - models/ignite-mast-stage0.md
+      - models/ignite-mast-stage1.md
+      - models/ignite-mast-spectrogram-quality.md
+      - models/ignite-mast-handoff.md
+      - models/ignite-mast-v2-25ms.md
   - Shot Design:
       - shot-design/overview.md
       - shot-design/cli.md
